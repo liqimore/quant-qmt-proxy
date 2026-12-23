@@ -8,9 +8,16 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Iterator
 
-from app.config import Settings, XTQuantMode
+from app.config import Settings, XTQuantBackend, XTQuantMode
 from app.services.contracts import QuoteSubscriptionSpec, WholeQuoteSubscriptionSpec
-from app.services.xtdata_gateway import XTQUANT_DATA_AVAILABLE, XtDataGateway, to_epoch_ms
+from app.services.qmt_bridge_server import QmtBridgeError, QmtBridgeHub
+from app.services.xtdata_gateway import (
+    XTQUANT_DATA_AVAILABLE,
+    XtDataGateway,
+    safe_float,
+    safe_int,
+    to_epoch_ms,
+)
 from app.utils.exceptions import DataServiceException
 from app.utils.logger import logger
 
@@ -34,23 +41,39 @@ class SubscriptionRecord:
     created_at_ms: int = field(default_factory=lambda: int(time.time() * 1000))
     native_subids: list[int] = field(default_factory=list)
     consumer_queues: dict[str, queue.Queue] = field(default_factory=dict)
+    consumer_locks: dict[str, threading.Lock] = field(default_factory=dict)
     consumer_drop_counts: dict[str, int] = field(default_factory=dict)
     active: bool = True
 
 
 class XtDataSubscriptionHub:
-    def __init__(self, settings: Settings, gateway: XtDataGateway):
+    STREAM_CLOSED = object()
+
+    def __init__(
+        self,
+        settings: Settings,
+        gateway: XtDataGateway,
+        bridge_hub: QmtBridgeHub | None = None,
+    ):
         self.settings = settings
         self.gateway = gateway
+        self._bridge_hub = bridge_hub
         self._lock = threading.RLock()
         self._runner_lock = threading.Lock()
         self._subscriptions: dict[str, SubscriptionRecord] = {}
+        self._bridge_unregisters: dict[str, list[Callable[[], None]]] = {}
         self._runner_started = False
         self._runner_thread: threading.Thread | None = None
         self._runner_last_error: str | None = None
 
+    def _use_bridge(self) -> bool:
+        return (
+            self.settings.xtquant.mode != XTQuantMode.MOCK
+            and self.settings.xtquant.backend in {XTQuantBackend.EMBEDDED_SOCKET, XTQuantBackend.EMBEDDED_FILE}
+        )
+
     def _start_runtime_if_needed(self) -> None:
-        if self.settings.xtquant.mode == XTQuantMode.MOCK:
+        if self.settings.xtquant.mode == XTQuantMode.MOCK or self._use_bridge():
             return
         if not XTQUANT_DATA_AVAILABLE:
             return
@@ -91,9 +114,20 @@ class XtDataSubscriptionHub:
         spec: QuoteSubscriptionSpec,
         stop_checker: Callable[[], bool] | None = None,
     ) -> Iterator[dict[str, Any]]:
-        subscription_id = self._create_quote_subscription(spec, persistent=False)
+        consumer_id = uuid.uuid4().hex
+        consumer_queue: queue.Queue = queue.Queue(maxsize=self.settings.xtquant.data.max_queue_size)
+        subscription_id = self._create_quote_subscription(
+            spec,
+            persistent=False,
+            initial_consumer=(consumer_id, consumer_queue),
+        )
         try:
-            yield from self.stream_blocking(subscription_id, stop_checker=stop_checker)
+            yield from self._stream_registered_blocking(
+                subscription_id,
+                consumer_id,
+                consumer_queue,
+                stop_checker=stop_checker,
+            )
         finally:
             self.delete_subscription(subscription_id)
 
@@ -102,9 +136,20 @@ class XtDataSubscriptionHub:
         spec: WholeQuoteSubscriptionSpec,
         stop_checker: Callable[[], bool] | None = None,
     ) -> Iterator[dict[str, Any]]:
-        subscription_id = self._create_whole_quote_subscription(spec, persistent=False)
+        consumer_id = uuid.uuid4().hex
+        consumer_queue: queue.Queue = queue.Queue(maxsize=self.settings.xtquant.data.max_queue_size)
+        subscription_id = self._create_whole_quote_subscription(
+            spec,
+            persistent=False,
+            initial_consumer=(consumer_id, consumer_queue),
+        )
         try:
-            yield from self.stream_blocking(subscription_id, stop_checker=stop_checker)
+            yield from self._stream_registered_blocking(
+                subscription_id,
+                consumer_id,
+                consumer_queue,
+                stop_checker=stop_checker,
+            )
         finally:
             self.delete_subscription(subscription_id)
 
@@ -114,17 +159,35 @@ class XtDataSubscriptionHub:
         stop_checker: Callable[[], bool] | None = None,
     ) -> Iterator[dict[str, Any]]:
         consumer_id, consumer_queue = self._register_consumer(subscription_id)
-        record = self._get_record(subscription_id)
+        return self._stream_registered_blocking(
+            subscription_id,
+            consumer_id,
+            consumer_queue,
+            stop_checker=stop_checker,
+        )
+
+    def _stream_registered_blocking(
+        self,
+        subscription_id: str,
+        consumer_id: str,
+        consumer_queue: queue.Queue,
+        stop_checker: Callable[[], bool] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        with self._lock:
+            record = self._get_record(subscription_id)
         try:
             if self.settings.xtquant.mode == XTQuantMode.MOCK:
-                while stop_checker is None or stop_checker():
+                while record.active and (stop_checker is None or stop_checker()):
                     yield self._mock_event(record)
                     time.sleep(1.0)
                 return
 
-            while stop_checker is None or stop_checker():
+            while record.active and (stop_checker is None or stop_checker()):
                 try:
-                    yield consumer_queue.get(timeout=1.0)
+                    event = consumer_queue.get(timeout=1.0)
+                    if event is self.STREAM_CLOSED:
+                        return
+                    yield event
                 except queue.Empty:
                     continue
         finally:
@@ -132,7 +195,8 @@ class XtDataSubscriptionHub:
 
     async def stream_async(self, subscription_id: str) -> AsyncIterator[dict[str, Any]]:
         consumer_id, consumer_queue = self._register_consumer(subscription_id)
-        record = self._get_record(subscription_id)
+        with self._lock:
+            record = self._get_record(subscription_id)
         try:
             if self.settings.xtquant.mode == XTQuantMode.MOCK:
                 while record.active:
@@ -143,6 +207,8 @@ class XtDataSubscriptionHub:
             while record.active:
                 try:
                     item = await asyncio.to_thread(consumer_queue.get, True, 1.0)
+                    if item is self.STREAM_CLOSED:
+                        return
                     yield item
                 except queue.Empty:
                     continue
@@ -152,9 +218,20 @@ class XtDataSubscriptionHub:
     def delete_subscription(self, subscription_id: str) -> bool:
         with self._lock:
             record = self._subscriptions.pop(subscription_id, None)
+            consumers = (
+                [(cid, q, record.consumer_locks.get(cid)) for cid, q in record.consumer_queues.items()]
+                if record is not None
+                else []
+            )
         if not record:
             return False
         record.active = False
+        for _cid, consumer_queue, consumer_lock in consumers:
+            if consumer_lock is not None:
+                with consumer_lock:
+                    self._put_drop_oldest(consumer_queue, self.STREAM_CLOSED)
+            else:
+                self._put_drop_oldest(consumer_queue, self.STREAM_CLOSED)
         self._unsubscribe_native(record)
         logger.info(f"deleted subscription: id={subscription_id}, type={record.subscription_type}")
         return True
@@ -176,8 +253,14 @@ class XtDataSubscriptionHub:
         for subscription_id in subscription_ids:
             self.delete_subscription(subscription_id)
 
-    def _create_quote_subscription(self, spec: QuoteSubscriptionSpec, persistent: bool) -> str:
-        if not spec.symbols:
+    def _create_quote_subscription(
+        self,
+        spec: QuoteSubscriptionSpec,
+        persistent: bool,
+        initial_consumer: tuple[str, queue.Queue] | None = None,
+    ) -> str:
+        cleaned_symbols = [symbol.strip().upper() for symbol in (spec.symbols or []) if isinstance(symbol, str) and symbol.strip()]
+        if not cleaned_symbols:
             raise DataServiceException("symbols must not be empty", error_code="EMPTY_SYMBOLS")
         if spec.count < -1:
             raise DataServiceException("subscription count must be -1 or greater", error_code="INVALID_SUBSCRIPTION_COUNT")
@@ -191,12 +274,17 @@ class XtDataSubscriptionHub:
             subscription_id=subscription_id,
             subscription_type="quote",
             persistent=persistent,
-            symbols=[symbol.strip().upper() for symbol in spec.symbols if symbol.strip()],
+            symbols=cleaned_symbols,
             period=spec.period,
             start_time=spec.start_time,
             adjust_type=spec.adjust_type,
             count=spec.count,
         )
+        if initial_consumer is not None:
+            consumer_id, consumer_queue = initial_consumer
+            record.consumer_queues[consumer_id] = consumer_queue
+            record.consumer_locks[consumer_id] = threading.Lock()
+            record.consumer_drop_counts[consumer_id] = 0
         with self._lock:
             self._ensure_subscription_capacity_locked()
             self._subscriptions[subscription_id] = record
@@ -213,7 +301,12 @@ class XtDataSubscriptionHub:
         )
         return subscription_id
 
-    def _create_whole_quote_subscription(self, spec: WholeQuoteSubscriptionSpec, persistent: bool) -> str:
+    def _create_whole_quote_subscription(
+        self,
+        spec: WholeQuoteSubscriptionSpec,
+        persistent: bool,
+        initial_consumer: tuple[str, queue.Queue] | None = None,
+    ) -> str:
         if not self.settings.xtquant.data.whole_quote_enabled:
             raise DataServiceException("whole quote subscriptions are disabled by configuration", error_code="WHOLE_QUOTE_DISABLED")
         if self.settings.xtquant.mode == XTQuantMode.MOCK and not persistent:
@@ -223,9 +316,14 @@ class XtDataSubscriptionHub:
             subscription_id=subscription_id,
             subscription_type="whole_quote",
             persistent=persistent,
-            markets=[market.upper() for market in spec.markets] or ["SH", "SZ"],
+            markets=[market.strip().upper() for market in (spec.markets or []) if isinstance(market, str) and market.strip()] or ["SH", "SZ"],
             period="tick",
         )
+        if initial_consumer is not None:
+            consumer_id, consumer_queue = initial_consumer
+            record.consumer_queues[consumer_id] = consumer_queue
+            record.consumer_locks[consumer_id] = threading.Lock()
+            record.consumer_drop_counts[consumer_id] = 0
         with self._lock:
             self._ensure_subscription_capacity_locked()
             self._subscriptions[subscription_id] = record
@@ -256,6 +354,9 @@ class XtDataSubscriptionHub:
     def _subscribe_native_quote(self, record: SubscriptionRecord) -> None:
         if self.settings.xtquant.mode == XTQuantMode.MOCK:
             return
+        if self._use_bridge():
+            self._subscribe_bridge_quote(record)
+            return
         if not XTQUANT_DATA_AVAILABLE:
             raise DataServiceException("xtquant.xtdata is unavailable", error_code="XTDATA_UNAVAILABLE")
         self._start_runtime_if_needed()
@@ -264,7 +365,6 @@ class XtDataSubscriptionHub:
             for event in self._normalize_payload(record.period, payload):
                 self._fanout(record.subscription_id, event)
 
-        native_subids = []
         try:
             for symbol in record.symbols:
                 subid = xtdata.subscribe_quote2(
@@ -278,8 +378,7 @@ class XtDataSubscriptionHub:
                 )
                 if subid < 0:
                     raise DataServiceException("xtdata quote subscription failed", error_code="SUBSCRIPTION_FAILED")
-                native_subids.append(subid)
-            record.native_subids = native_subids
+                record.native_subids.append(subid)
             logger.info(
                 f"native quote subscription ready: id={record.subscription_id}, subids={record.native_subids}"
             )
@@ -287,8 +386,79 @@ class XtDataSubscriptionHub:
             self._unsubscribe_native(record)
             raise
 
+    def _subscribe_bridge_quote(self, record: SubscriptionRecord) -> None:
+        self.gateway.ensure_ready()
+        if self._bridge_hub is None:
+            raise DataServiceException("QMT embedded bridge hub is not configured", error_code="XTDATA_UNAVAILABLE")
+
+        def callback(payload: dict[str, Any]) -> None:
+            for event in self._normalize_payload(record.period, payload):
+                self._fanout(record.subscription_id, event)
+
+        unregisters: list[Callable[[], None]] = []
+        try:
+            for symbol in record.symbols:
+                resp = self._bridge_hub.request(
+                    "subscribe_quote",
+                    {
+                        "stock_code": symbol,
+                        "period": record.period,
+                        "dividend_type": record.adjust_type,
+                    },
+                )
+                subid = int((resp or {}).get("sub_id", -1)) if isinstance(resp, dict) else int(resp or -1)
+                if subid <= 0:
+                    raise DataServiceException("bridge quote subscription failed", error_code="SUBSCRIPTION_FAILED")
+                record.native_subids.append(subid)
+                unregisters.append(self._bridge_hub.register_quote_listener(subid, callback))
+            with self._lock:
+                self._bridge_unregisters[record.subscription_id] = unregisters
+            logger.info(
+                f"bridge quote subscription ready: id={record.subscription_id}, subids={record.native_subids}"
+            )
+        except Exception as exc:
+            for fn in unregisters:
+                try:
+                    fn()
+                except Exception:
+                    pass
+            self._unsubscribe_native(record)
+            if isinstance(exc, QmtBridgeError):
+                raise DataServiceException(str(exc), error_code="XTDATA_UNAVAILABLE") from exc
+            raise
+
+    def _subscribe_bridge_whole_quote(self, record: SubscriptionRecord) -> None:
+        self.gateway.ensure_ready()
+        if self._bridge_hub is None:
+            raise DataServiceException("QMT embedded bridge hub is not configured", error_code="XTDATA_UNAVAILABLE")
+
+        def callback(payload: dict[str, Any]) -> None:
+            for event in self._normalize_payload("tick", payload):
+                self._fanout(record.subscription_id, event)
+
+        try:
+            resp = self._bridge_hub.request(
+                "subscribe_whole_quote",
+                {"code_list": record.markets or ["SH", "SZ"]},
+            )
+            subid = int((resp or {}).get("sub_id", -1)) if isinstance(resp, dict) else int(resp or -1)
+            if subid <= 0:
+                raise DataServiceException("bridge whole-quote subscription failed", error_code="SUBSCRIPTION_FAILED")
+            record.native_subids = [subid]
+            unregister = self._bridge_hub.register_quote_listener(subid, callback)
+            with self._lock:
+                self._bridge_unregisters[record.subscription_id] = [unregister]
+            logger.info(
+                f"bridge whole-quote subscription ready: id={record.subscription_id}, subids={record.native_subids}"
+            )
+        except QmtBridgeError as exc:
+            raise DataServiceException(str(exc), error_code="XTDATA_UNAVAILABLE") from exc
+
     def _subscribe_native_whole_quote(self, record: SubscriptionRecord) -> None:
         if self.settings.xtquant.mode == XTQuantMode.MOCK:
+            return
+        if self._use_bridge():
+            self._subscribe_bridge_whole_quote(record)
             return
         if not XTQUANT_DATA_AVAILABLE:
             raise DataServiceException("xtquant.xtdata is unavailable", error_code="XTDATA_UNAVAILABLE")
@@ -309,6 +479,22 @@ class XtDataSubscriptionHub:
     def _unsubscribe_native(self, record: SubscriptionRecord) -> None:
         if self.settings.xtquant.mode == XTQuantMode.MOCK:
             return
+        if self._use_bridge():
+            with self._lock:
+                unregisters = self._bridge_unregisters.pop(record.subscription_id, [])
+            for fn in unregisters:
+                try:
+                    fn()
+                except Exception:
+                    pass
+            if self._bridge_hub is not None and self._bridge_hub.is_connected():
+                for subid in list(record.native_subids):
+                    try:
+                        self._bridge_hub.request("unsubscribe_quote", {"sub_id": subid}, timeout=3.0)
+                    except Exception as exc:
+                        logger.warning(f"bridge unsubscribe_quote failed for {subid}: {exc}")
+            record.native_subids = []
+            return
         if not XTQUANT_DATA_AVAILABLE:
             return
         for subid in list(record.native_subids):
@@ -324,6 +510,7 @@ class XtDataSubscriptionHub:
         with self._lock:
             record = self._get_record(subscription_id)
             record.consumer_queues[consumer_id] = consumer_queue
+            record.consumer_locks[consumer_id] = threading.Lock()
             record.consumer_drop_counts[consumer_id] = 0
         return consumer_id, consumer_queue
 
@@ -333,6 +520,7 @@ class XtDataSubscriptionHub:
             if not record:
                 return
             record.consumer_queues.pop(consumer_id, None)
+            record.consumer_locks.pop(consumer_id, None)
             record.consumer_drop_counts.pop(consumer_id, None)
             should_cleanup = not record.persistent and not record.consumer_queues
         if should_cleanup:
@@ -341,37 +529,56 @@ class XtDataSubscriptionHub:
     def _fanout(self, subscription_id: str, event: dict[str, Any]) -> None:
         with self._lock:
             record = self._subscriptions.get(subscription_id)
-            if not record:
+            if not record or not record.active:
                 return
-            consumer_queues = list(record.consumer_queues.items())
-        for consumer_id, consumer_queue in consumer_queues:
+            consumers = [
+                (cid, q, record.consumer_locks.get(cid))
+                for cid, q in record.consumer_queues.items()
+            ]
+        for consumer_id, consumer_queue, consumer_lock in consumers:
+            if consumer_lock is not None:
+                with consumer_lock:
+                    dropped = self._put_drop_oldest(consumer_queue, event)
+            else:
+                dropped = self._put_drop_oldest(consumer_queue, event)
+            if dropped:
+                dropped_total = 0
+                with self._lock:
+                    latest_record = self._subscriptions.get(subscription_id)
+                    if latest_record and consumer_id in latest_record.consumer_drop_counts:
+                        dropped_total = latest_record.consumer_drop_counts[consumer_id] + 1
+                        latest_record.consumer_drop_counts[consumer_id] = dropped_total
+                if dropped_total == 1 or (dropped_total > 0 and dropped_total % 100 == 0):
+                    logger.warning(
+                        f"subscription queue overflow: subscription_id={subscription_id}, consumer_id={consumer_id}, dropped_total={dropped_total}"
+                    )
+
+    @staticmethod
+    def _put_drop_oldest(consumer_queue: queue.Queue, event: Any) -> bool:
+        dropped = False
+        for _ in range(3):
             try:
                 consumer_queue.put_nowait(event)
+                return dropped
             except queue.Full:
+                dropped = True
                 try:
                     consumer_queue.get_nowait()
                 except queue.Empty:
                     pass
-                consumer_queue.put_nowait(event)
-                with self._lock:
-                    latest_record = self._subscriptions.get(subscription_id)
-                    if not latest_record:
-                        continue
-                    dropped_total = latest_record.consumer_drop_counts.get(consumer_id, 0) + 1
-                    latest_record.consumer_drop_counts[consumer_id] = dropped_total
-                if dropped_total == 1 or dropped_total % 100 == 0:
-                    logger.warning(
-                        f"subscription queue overflow: subscription_id={subscription_id}, consumer_id={consumer_id}, dropped_total={dropped_total}"
-                    )
+        return dropped
 
     def _normalize_payload(self, period: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(payload, dict):
             return []
         events: list[dict[str, Any]] = []
         for symbol, value in payload.items():
+            if value is None:
+                continue
             if isinstance(value, list) and value and isinstance(value[0], dict):
                 for item in value:
-                    events.append(self._build_event(symbol, period, item))
+                    if item is not None:
+                        events.append(self._build_event(symbol, period, item))
             else:
                 events.append(self._build_event(symbol, period, value))
         return events
@@ -395,17 +602,12 @@ class XtDataSubscriptionHub:
                 if normalized_key in {"time", "time_ms"}:
                     bar_time_ms = to_epoch_ms(value)
                     continue
-                normalized_value = value
                 if normalized_key in {"volume", "open_interest", "suspend_flag"}:
-                    try:
-                        normalized_value = int(value or 0)
-                    except Exception:
-                        normalized_value = 0
+                    normalized_value: Any = safe_int(value)
                 elif normalized_key != "time_ms":
-                    try:
-                        normalized_value = float(value or 0.0)
-                    except Exception:
-                        normalized_value = 0.0
+                    normalized_value = safe_float(value)
+                else:
+                    normalized_value = value
                 bar[normalized_key] = normalized_value
         bar["time_ms"] = bar_time_ms
         return {

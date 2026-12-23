@@ -37,7 +37,7 @@ router = APIRouter(prefix="/api/v1/data", tags=["数据服务"])
 
 
 @router.post("/kline-history")
-async def get_kline_history(
+def get_kline_history(
     request: KlineHistoryRequestModel,
     api_key: str | None = Depends(verify_api_key),
     market_data_service: MarketDataService = Depends(get_market_data_service),
@@ -60,7 +60,7 @@ async def get_kline_history(
 
 
 @router.post("/tick-history")
-async def get_tick_history(
+def get_tick_history(
     request: TickHistoryRequestModel,
     api_key: str | None = Depends(verify_api_key),
     market_data_service: MarketDataService = Depends(get_market_data_service),
@@ -81,7 +81,7 @@ async def get_tick_history(
 
 
 @router.post("/full-tick")
-async def get_full_tick_snapshot(
+def get_full_tick_snapshot(
     request: TickHistoryRequestModel,
     api_key: str | None = Depends(verify_api_key),
     market_data_service: MarketDataService = Depends(get_market_data_service),
@@ -94,7 +94,7 @@ async def get_full_tick_snapshot(
 
 
 @router.post("/financial")
-async def get_financial_data(
+def get_financial_data(
     request: FinancialDataRequestModel,
     api_key: str | None = Depends(verify_api_key),
     reference_data_service: ReferenceDataService = Depends(get_reference_data_service),
@@ -114,7 +114,7 @@ async def get_financial_data(
 
 
 @router.get("/instrument/{symbol}")
-async def get_instrument_detail(
+def get_instrument_detail(
     symbol: str,
     complete: bool = Query(False),
     api_key: str | None = Depends(verify_api_key),
@@ -128,7 +128,7 @@ async def get_instrument_detail(
 
 
 @router.post("/trading-calendar")
-async def get_trading_calendar(
+def get_trading_calendar(
     request: TradingCalendarRequestModel,
     api_key: str | None = Depends(verify_api_key),
     reference_data_service: ReferenceDataService = Depends(get_reference_data_service),
@@ -147,7 +147,7 @@ async def get_trading_calendar(
 
 
 @router.post("/index-weight")
-async def get_index_weight(
+def get_index_weight(
     request: IndexWeightRequestModel,
     api_key: str | None = Depends(verify_api_key),
     reference_data_service: ReferenceDataService = Depends(get_reference_data_service),
@@ -160,7 +160,7 @@ async def get_index_weight(
 
 
 @router.get("/sectors")
-async def get_sector_list(
+def get_sector_list(
     api_key: str | None = Depends(verify_api_key),
     reference_data_service: ReferenceDataService = Depends(get_reference_data_service),
 ):
@@ -172,7 +172,7 @@ async def get_sector_list(
 
 
 @router.post("/l2/quote")
-async def get_l2_quote(
+def get_l2_quote(
     request: L2RequestModel,
     api_key: str | None = Depends(verify_api_key),
     market_data_service: MarketDataService = Depends(get_market_data_service),
@@ -185,7 +185,7 @@ async def get_l2_quote(
 
 
 @router.post("/l2/order")
-async def get_l2_order(
+def get_l2_order(
     request: L2RequestModel,
     api_key: str | None = Depends(verify_api_key),
     market_data_service: MarketDataService = Depends(get_market_data_service),
@@ -198,7 +198,7 @@ async def get_l2_order(
 
 
 @router.post("/l2/transaction")
-async def get_l2_transaction(
+def get_l2_transaction(
     request: L2RequestModel,
     api_key: str | None = Depends(verify_api_key),
     market_data_service: MarketDataService = Depends(get_market_data_service),
@@ -213,7 +213,7 @@ async def get_l2_transaction(
 
 
 @router.post("/subscriptions/quote")
-async def create_quote_subscription(
+def create_quote_subscription(
     request: QuoteSubscriptionRequestModel,
     api_key: str | None = Depends(verify_api_key),
     ui_subscription_service: UiSubscriptionService = Depends(get_ui_subscription_service),
@@ -234,7 +234,7 @@ async def create_quote_subscription(
 
 
 @router.post("/subscriptions/whole-quote")
-async def create_whole_quote_subscription(
+def create_whole_quote_subscription(
     request: WholeQuoteSubscriptionRequestModel,
     api_key: str | None = Depends(verify_api_key),
     ui_subscription_service: UiSubscriptionService = Depends(get_ui_subscription_service),
@@ -249,7 +249,7 @@ async def create_whole_quote_subscription(
 
 
 @router.get("/subscriptions")
-async def list_subscriptions(
+def list_subscriptions(
     api_key: str | None = Depends(verify_api_key),
     ui_subscription_service: UiSubscriptionService = Depends(get_ui_subscription_service),
 ):
@@ -260,7 +260,7 @@ async def list_subscriptions(
 
 
 @router.get("/subscriptions/{subscription_id}")
-async def get_subscription_info(
+def get_subscription_info(
     subscription_id: str,
     api_key: str | None = Depends(verify_api_key),
     ui_subscription_service: UiSubscriptionService = Depends(get_ui_subscription_service),
@@ -272,7 +272,7 @@ async def get_subscription_info(
 
 
 @router.delete("/subscriptions/{subscription_id}")
-async def delete_subscription(
+def delete_subscription(
     subscription_id: str,
     api_key: str | None = Depends(verify_api_key),
     ui_subscription_service: UiSubscriptionService = Depends(get_ui_subscription_service),

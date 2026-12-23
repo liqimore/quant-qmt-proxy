@@ -19,7 +19,7 @@ SIDE_TO_XT = {"BUY": 23, "SELL": 24}
 
 
 @router.post("/sessions")
-async def open_session(
+def open_session(
     request: OpenSessionRequestModel,
     api_key: str | None = Depends(verify_api_key),
     trading_manager: TradingSessionManager = Depends(get_trading_session_manager),
@@ -32,7 +32,7 @@ async def open_session(
 
 
 @router.get("/sessions/{session_id}")
-async def get_session(
+def get_session(
     session_id: str,
     api_key: str | None = Depends(verify_api_key),
     trading_manager: TradingSessionManager = Depends(get_trading_session_manager),
@@ -44,7 +44,7 @@ async def get_session(
 
 
 @router.delete("/sessions/{session_id}")
-async def close_session(
+def close_session(
     session_id: str,
     api_key: str | None = Depends(verify_api_key),
     trading_manager: TradingSessionManager = Depends(get_trading_session_manager),
@@ -60,7 +60,7 @@ async def close_session(
 
 
 @router.get("/sessions/{session_id}/asset")
-async def get_stock_asset(
+def get_stock_asset(
     session_id: str,
     api_key: str | None = Depends(verify_api_key),
     trading_manager: TradingSessionManager = Depends(get_trading_session_manager),
@@ -72,7 +72,7 @@ async def get_stock_asset(
 
 
 @router.get("/sessions/{session_id}/positions")
-async def get_stock_positions(
+def get_stock_positions(
     session_id: str,
     api_key: str | None = Depends(verify_api_key),
     trading_manager: TradingSessionManager = Depends(get_trading_session_manager),
@@ -87,7 +87,7 @@ async def get_stock_positions(
 
 
 @router.get("/sessions/{session_id}/orders")
-async def get_stock_orders(
+def get_stock_orders(
     session_id: str,
     cancelable_only: bool = False,
     api_key: str | None = Depends(verify_api_key),
@@ -103,7 +103,7 @@ async def get_stock_orders(
 
 
 @router.get("/sessions/{session_id}/trades")
-async def get_stock_trades(
+def get_stock_trades(
     session_id: str,
     api_key: str | None = Depends(verify_api_key),
     trading_manager: TradingSessionManager = Depends(get_trading_session_manager),
@@ -118,7 +118,7 @@ async def get_stock_trades(
 
 
 @router.post("/sessions/{session_id}/orders")
-async def submit_stock_order(
+def submit_stock_order(
     session_id: str,
     request: SubmitStockOrderRequestModel,
     api_key: str | None = Depends(verify_api_key),
@@ -143,7 +143,7 @@ async def submit_stock_order(
 
 
 @router.post("/sessions/{session_id}/cancel")
-async def cancel_stock_order(
+def cancel_stock_order(
     session_id: str,
     request: CancelStockOrderRequestModel,
     api_key: str | None = Depends(verify_api_key),

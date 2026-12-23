@@ -207,6 +207,7 @@ class DataGrpcService(data_pb2_grpc.DataServiceServicer):
             return self._error_response(context, self._grpc_status_for_error(exc), exc.message, data_pb2.L2TransactionResponse)
 
     def StreamQuote(self, request, context):
+        stream = None
         try:
             stream = self.market_data_service.stream_quote(
                 QuoteSubscriptionSpec(
@@ -223,8 +224,13 @@ class DataGrpcService(data_pb2_grpc.DataServiceServicer):
         except DataServiceException as exc:
             context.set_code(self._grpc_status_for_error(exc))
             context.set_details(exc.message)
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
 
     def StreamWholeQuote(self, request, context):
+        stream = None
         try:
             stream = self.market_data_service.stream_whole_quote(
                 WholeQuoteSubscriptionSpec(markets=list(request.markets) or ["SH", "SZ"]),
@@ -235,6 +241,10 @@ class DataGrpcService(data_pb2_grpc.DataServiceServicer):
         except DataServiceException as exc:
             context.set_code(self._grpc_status_for_error(exc))
             context.set_details(exc.message)
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
 
     def _to_kline_series(self, item: dict):
         return data_pb2.KlineSeries(
