@@ -1,6 +1,20 @@
 xtquant:
-  # MiniQMT 通常使用 userdata_mini；券商 QMT / 投研端通常使用 userdata
-  qmt_userdata_path: "C:\\国金证券QMT交易端\\userdata"
+  # 后端模式:
+  # - "xtquant"（默认）：原生 MiniQMT / xtquant RPC 直连
+  # - "embedded_socket"：无 MiniQMT 权限时，使用完整版 QMT 内置桥接回环 TCP
+  # - "embedded_file"：无 MiniQMT 权限且禁网时，使用完整版 QMT 本机原子文件队列
+  backend: "xtquant"
+
+  # 仅 backend 为 "embedded_socket" 或 "embedded_file" 时生效
+  bridge:
+    host: "127.0.0.1"
+    port: 18600
+    auth_token: ""
+    io_dir: "C:\\qmt_bridge_io"
+
+  # 仅 backend 为 "xtquant" 时需要：MiniQMT 通常使用 userdata_mini；券商 QMT 通常使用 userdata
+  qmt_userdata_path: "C:\\path\\to\\your\\QMT\\userdata_mini"
+
   trading:
     enable_prod_orders: false
     accounts:
