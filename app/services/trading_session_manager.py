@@ -8,8 +8,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Iterator
 
-from app.config import AccountKind, Settings, XTQuantMode, XTQuantTradingAccountConfig
+from app.config import AccountKind, Settings, XTQuantBackend, XTQuantMode, XTQuantTradingAccountConfig
 from app.services.contracts import CancelStockOrderCommand, OpenSessionCommand, SubmitStockOrderCommand
+from app.services.embedded_trader_gateway import EmbeddedTraderGateway
+from app.services.qmt_bridge_server import QmtBridgeHub
 from app.services.trading_event_hub import TradingEventHub
 from app.services.xttrader_gateway import XTQUANT_TRADER_AVAILABLE, XTTraderGateway
 from app.utils.exceptions import TradingServiceException
@@ -29,7 +31,7 @@ class TradingSession:
     account_kind: str
     orders_enabled: bool
     opened_at_ms: int
-    gateway: XTTraderGateway | None = None
+    gateway: XTTraderGateway | EmbeddedTraderGateway | None = None
     orders: dict[str, dict[str, Any]] = field(default_factory=dict)
     trades: list[dict[str, Any]] = field(default_factory=list)
     asset: dict[str, Any] | None = None
@@ -51,9 +53,15 @@ class TradingSessionManager:
         "1": 1,
     }
 
-    def __init__(self, settings: Settings, event_hub: TradingEventHub | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        event_hub: TradingEventHub | None = None,
+        bridge_hub: QmtBridgeHub | None = None,
+    ):
         self.settings = settings
         self.event_hub = event_hub or TradingEventHub()
+        self._bridge_hub = bridge_hub
         self._lock = threading.RLock()
         self._sessions: dict[str, TradingSession] = {}
         self._mock_order_counter = 1000
@@ -300,8 +308,13 @@ class TradingSessionManager:
             "secu_account": session.account_id,
         }
         with self._lock:
-            session.orders[order["order_id"]] = order
-        self._publish_event(command.session_id, "order_update", order)
+            existing_order = session.orders.get(order["order_id"])
+            if existing_order is not None:
+                order = existing_order
+            else:
+                session.orders[order["order_id"]] = order
+        if existing_order is None:
+            self._publish_event(command.session_id, "order_update", order)
         logger.info(
             f"submitted real order: session_id={command.session_id}, account_id={session.account_id}, order_id={order['order_id']}, stock_code={normalized_command.stock_code}, volume={normalized_command.volume}, price_type={normalized_command.price_type}"
         )
@@ -392,7 +405,28 @@ class TradingSessionManager:
         for session_id in session_ids:
             self.close_session(session_id)
 
-    def _connect_gateway(self, account_id: str, account_type: str, session_id: str) -> XTTraderGateway:
+    def _connect_gateway(
+        self, account_id: str, account_type: str, session_id: str
+    ) -> XTTraderGateway | EmbeddedTraderGateway:
+        if self.settings.xtquant.backend in {XTQuantBackend.EMBEDDED_SOCKET, XTQuantBackend.EMBEDDED_FILE}:
+            if self._bridge_hub is None:
+                raise TradingServiceException(
+                    f"QMT embedded bridge ({self.settings.xtquant.backend.value}) is not initialized",
+                    "XTTRADER_UNAVAILABLE",
+                )
+            gateway: XTTraderGateway | EmbeddedTraderGateway = EmbeddedTraderGateway(
+                bridge_hub=self._bridge_hub,
+                account_id=account_id,
+                account_type=account_type,
+                event_handler=lambda event_type, payload: self._handle_gateway_event(session_id, event_type, payload),
+                order_ack_timeout_seconds=self.settings.xtquant.bridge.order_ack_timeout_seconds,
+            )
+            try:
+                gateway.connect()
+            except RuntimeError as exc:
+                raise TradingServiceException(str(exc), "XTTRADER_UNAVAILABLE") from exc
+            return gateway
+
         if not XTQUANT_TRADER_AVAILABLE or not self.settings.xtquant.data.qmt_userdata_path:
             raise TradingServiceException(
                 "xttrader is unavailable; check xtquant installation and qmt_userdata_path",

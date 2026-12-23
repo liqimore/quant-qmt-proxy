@@ -10,6 +10,7 @@ import grpc
 from app.config import Settings, get_settings
 from app.dependencies import (
     get_market_data_service,
+    get_qmt_bridge_hub,
     get_reference_data_service,
     get_trading_session_manager,
 )
@@ -219,6 +220,9 @@ def create_grpc_server(settings: Settings | None = None) -> grpc.Server:
         ],
     )
 
+    bridge_hub = get_qmt_bridge_hub(settings)
+    if bridge_hub is not None:
+        logger.info(f"QMT embedded bridge hub active for gRPC: {bridge_hub.status_info()}")
     market_data_service = get_market_data_service(settings)
     reference_data_service = get_reference_data_service(settings)
     trading_manager = get_trading_session_manager(settings)
@@ -273,6 +277,12 @@ def serve(settings: Settings | None = None) -> None:
             get_trading_session_manager(settings).shutdown()
         except Exception as exc:
             logger.error(f"failed to shutdown trading manager: {exc}")
+        try:
+            bridge_hub = get_qmt_bridge_hub(settings)
+            if bridge_hub is not None:
+                bridge_hub.shutdown()
+        except Exception as exc:
+            logger.error(f"failed to shutdown QMT bridge hub: {exc}")
         server.stop(grace=5)
 
 

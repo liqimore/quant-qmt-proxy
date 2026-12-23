@@ -138,6 +138,7 @@ def log_runtime_configuration(surface: str, settings: Any) -> None:
         "运行时配置: "
         f"surface={surface}, "
         f"mode={settings.xtquant.mode.value}, "
+        f"backend={settings.xtquant.backend.value}, "
         f"servers={settings.app_servers}, "
         f"app={settings.app.host}:{settings.app.port}, "
         f"grpc={settings.grpc_host}:{settings.grpc_port}, "

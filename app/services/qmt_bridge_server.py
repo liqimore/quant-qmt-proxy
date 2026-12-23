@@ -1,0 +1,710 @@
+"""Dual-transport bridge hub for QMT normal-mode embedded Python.
+
+Supports two interchangeable local transports behind one unified JSON protocol:
+- ``SocketQmtBridgeHub`` (``embedded_socket``): listens on ``127.0.0.1:18600`` and accepts
+  reverse TCP NDJSON connections from the thin relay running inside QMT.
+- ``FileQmtBridgeHub`` (``embedded_file``): exchanges atomic JSON request/response files
+  and appends JSONL events under a shared local directory (no network required).
+"""
+
+from __future__ import annotations
+
+import abc
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import socket
+import threading
+import time
+from typing import Any, Callable
+import uuid
+
+from app.config import Settings, XTQuantBackend, XTQuantMode
+from app.utils.logger import logger
+
+
+class QmtBridgeError(RuntimeError):
+    def __init__(self, message: str, error_code: str = "QMT_BRIDGE_ERROR"):
+        super().__init__(message)
+        self.error_code = error_code
+
+
+class QmtBridgeDisconnectedError(QmtBridgeError):
+    def __init__(self, message: str = "QMT embedded bridge is not connected"):
+        super().__init__(message, error_code="QMT_BRIDGE_DISCONNECTED")
+
+
+class QmtBridgeTimeoutError(QmtBridgeError):
+    def __init__(self, message: str = "QMT embedded bridge request timed out"):
+        super().__init__(message, error_code="QMT_BRIDGE_TIMEOUT")
+
+
+TradeListener = Callable[[str, Any], None]
+QuoteListener = Callable[[dict[str, Any]], None]
+
+
+class QmtBridgeHub(abc.ABC):
+    """Base interface shared by SocketQmtBridgeHub and FileQmtBridgeHub."""
+
+    def __init__(
+        self,
+        *,
+        backend_name: str,
+        request_timeout_seconds: float = 10.0,
+        heartbeat_timeout_seconds: float = 15.0,
+    ):
+        self.backend_name = backend_name
+        self.request_timeout_seconds = max(0.5, float(request_timeout_seconds))
+        self.heartbeat_timeout_seconds = max(1.0, float(heartbeat_timeout_seconds))
+        self._listener_lock = threading.RLock()
+        self._trade_listeners: dict[str, tuple[str, TradeListener]] = {}
+        self._quote_listeners: dict[int, QuoteListener] = {}
+        self._started = False
+        self._stopped = threading.Event()
+        self._last_seen_monotonic: float = 0.0
+        self._hello_info: dict[str, Any] = {}
+
+    @abc.abstractmethod
+    def start(self) -> None:
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def shutdown(self) -> None:
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def is_connected(self) -> bool:
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def request(
+        self,
+        op: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> Any:
+        raise NotImplementedError
+
+    def status_info(self) -> dict[str, Any]:
+        last_seen_age = (
+            round(max(0.0, time.monotonic() - self._last_seen_monotonic), 3)
+            if self._last_seen_monotonic > 0
+            else None
+        )
+        return {
+            "backend": self.backend_name,
+            "connected": self.is_connected(),
+            "account_id": self._hello_info.get("account_id", ""),
+            "py_version": self._hello_info.get("py_version", ""),
+            "pid": self._hello_info.get("pid"),
+            "last_seen_age_seconds": last_seen_age,
+        }
+
+    def register_trade_listener(self, account_id: str, listener: TradeListener) -> Callable[[], None]:
+        listener_id = uuid.uuid4().hex
+        normalized_account = (account_id or "").strip()
+        with self._listener_lock:
+            self._trade_listeners[listener_id] = (normalized_account, listener)
+
+        def unregister() -> None:
+            with self._listener_lock:
+                self._trade_listeners.pop(listener_id, None)
+
+        return unregister
+
+    def register_quote_listener(self, native_subid: int, listener: QuoteListener) -> Callable[[], None]:
+        sub_id = int(native_subid)
+        with self._listener_lock:
+            self._quote_listeners[sub_id] = listener
+
+        def unregister() -> None:
+            with self._listener_lock:
+                if self._quote_listeners.get(sub_id) is listener:
+                    self._quote_listeners.pop(sub_id, None)
+
+        return unregister
+
+    def _dispatch_event(self, message: dict[str, Any]) -> None:
+        event_type = str(message.get("event_type") or "").strip()
+        if not event_type:
+            return
+        if event_type == "quote":
+            sub_id = message.get("sub_id")
+            if sub_id is None:
+                return
+            try:
+                key = int(sub_id)
+            except (TypeError, ValueError):
+                return
+            with self._listener_lock:
+                listener = self._quote_listeners.get(key)
+            if listener is not None:
+                payload = message.get("data")
+                if isinstance(payload, dict):
+                    try:
+                        listener(payload)
+                    except Exception as exc:
+                        logger.warning(f"bridge quote listener failed for sub_id={key}: {exc}")
+            return
+
+        event_account = str(message.get("account_id") or "").strip()
+        payload = message.get("data")
+        with self._listener_lock:
+            targets = list(self._trade_listeners.values())
+        for registered_account, listener in targets:
+            if registered_account and event_account and registered_account != event_account:
+                continue
+            try:
+                listener(event_type, payload)
+            except Exception as exc:
+                logger.warning(f"bridge trade listener failed for event={event_type}: {exc}")
+
+    def _notify_disconnected(self) -> None:
+        with self._listener_lock:
+            targets = list(self._trade_listeners.values())
+        for _account, listener in targets:
+            try:
+                listener("disconnected", None)
+            except Exception as exc:
+                logger.warning(f"bridge disconnect listener error: {exc}")
+
+
+class _PendingRequest:
+    __slots__ = ("event", "response", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.response: dict[str, Any] | None = None
+        self.error: Exception | None = None
+
+
+class SocketQmtBridgeHub(QmtBridgeHub):
+    """Reverse-connect NDJSON TCP bridge hub listening on loopback (default 127.0.0.1:18600)."""
+
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 18600,
+        *,
+        auth_token: str = "",
+        request_timeout_seconds: float = 10.0,
+        heartbeat_timeout_seconds: float = 15.0,
+    ):
+        super().__init__(
+            backend_name=XTQuantBackend.EMBEDDED_SOCKET.value,
+            request_timeout_seconds=request_timeout_seconds,
+            heartbeat_timeout_seconds=heartbeat_timeout_seconds,
+        )
+        self.host = host
+        self.port = int(port)
+        self.auth_token = auth_token or ""
+        self._bound_port: int = self.port
+        self._server_sock: socket.socket | None = None
+        self._accept_thread: threading.Thread | None = None
+
+        self._conn_lock = threading.RLock()
+        self._send_lock = threading.Lock()
+        self._client_sock: socket.socket | None = None
+        self._client_peer: tuple[str, int] | None = None
+        self._client_authenticated = False
+        self._conn_generation = 0
+
+        self._pending_lock = threading.Lock()
+        self._pending: dict[str, _PendingRequest] = {}
+
+    @property
+    def bound_port(self) -> int:
+        return self._bound_port
+
+    def start(self) -> None:
+        with self._conn_lock:
+            if self._started:
+                return
+            self._stopped.clear()
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self.host, self.port))
+            srv.listen(8)
+            srv.settimeout(0.5)
+            self._bound_port = int(srv.getsockname()[1])
+            self._server_sock = srv
+            self._started = True
+            self._accept_thread = threading.Thread(
+                target=self._accept_loop,
+                name=f"qmt-bridge-accept-{self._bound_port}",
+                daemon=True,
+            )
+            self._accept_thread.start()
+            logger.info(f"QMT embedded socket bridge listening on {self.host}:{self._bound_port}")
+
+    def shutdown(self) -> None:
+        self._stopped.set()
+        with self._conn_lock:
+            self._started = False
+            srv = self._server_sock
+            self._server_sock = None
+            client = self._client_sock
+            self._client_sock = None
+            self._client_authenticated = False
+            self._client_peer = None
+        if srv is not None:
+            try:
+                srv.close()
+            except Exception:
+                pass
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+        self._fail_all_pending(QmtBridgeDisconnectedError("QMT embedded socket bridge shut down"))
+        if self._accept_thread is not None and self._accept_thread.is_alive():
+            self._accept_thread.join(timeout=2.0)
+        logger.info("QMT embedded socket bridge stopped")
+
+    def is_connected(self) -> bool:
+        with self._conn_lock:
+            if self._client_sock is None or not self._client_authenticated:
+                return False
+            last_seen = self._last_seen_monotonic
+        if last_seen <= 0:
+            return False
+        return (time.monotonic() - last_seen) <= self.heartbeat_timeout_seconds
+
+    def status_info(self) -> dict[str, Any]:
+        info = super().status_info()
+        with self._conn_lock:
+            peer = f"{self._client_peer[0]}:{self._client_peer[1]}" if self._client_peer else None
+        with self._pending_lock:
+            pending_count = len(self._pending)
+        info.update(
+            {
+                "listen_address": f"{self.host}:{self._bound_port}",
+                "peer": peer,
+                "pending_requests": pending_count,
+            }
+        )
+        return info
+
+    def request(
+        self,
+        op: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> Any:
+        if not self._started:
+            self.start()
+        with self._conn_lock:
+            sock = self._client_sock if self._client_authenticated else None
+        if sock is None or not self.is_connected():
+            raise QmtBridgeDisconnectedError(
+                f"QMT embedded socket bridge is not connected (listening on {self.host}:{self._bound_port})"
+            )
+
+        req_id = uuid.uuid4().hex
+        waiter = _PendingRequest()
+        with self._pending_lock:
+            self._pending[req_id] = waiter
+
+        frame = (
+            json.dumps(
+                {"type": "req", "id": req_id, "op": op, "params": params or {}},
+                ensure_ascii=False,
+                default=str,
+            )
+            + "\n"
+        ).encode("utf-8")
+
+        try:
+            with self._send_lock:
+                sock.sendall(frame)
+        except Exception as exc:
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            self._close_client_if_current(sock, notify=True)
+            raise QmtBridgeDisconnectedError(f"failed to send bridge request {op}: {exc}") from exc
+
+        effective_timeout = self.request_timeout_seconds if timeout is None else max(0.1, float(timeout))
+        completed = waiter.event.wait(timeout=effective_timeout)
+        with self._pending_lock:
+            self._pending.pop(req_id, None)
+
+        if not completed:
+            raise QmtBridgeTimeoutError(f"QMT embedded bridge request '{op}' timed out after {effective_timeout:.1f}s")
+        if waiter.error is not None:
+            raise waiter.error
+        resp = waiter.response or {}
+        if not resp.get("ok"):
+            err_msg = str(resp.get("error") or f"QMT bridge op '{op}' failed")
+            err_code = str(resp.get("error_code") or "QMT_BRIDGE_OP_FAILED")
+            raise QmtBridgeError(err_msg, error_code=err_code)
+        return resp.get("data")
+
+    def _accept_loop(self) -> None:
+        while not self._stopped.is_set():
+            srv = self._server_sock
+            if srv is None:
+                break
+            try:
+                conn, addr = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            reader = threading.Thread(
+                target=self._handle_client,
+                args=(conn, addr),
+                name=f"qmt-bridge-client-{addr[1]}",
+                daemon=True,
+            )
+            reader.start()
+
+    def _handle_client(self, conn: socket.socket, addr: tuple[str, int]) -> None:
+        logger.info(f"QMT embedded bridge peer connected: {addr[0]}:{addr[1]}")
+        buf = b""
+        authenticated = False
+        my_generation = 0
+        try:
+            conn.settimeout(5.0)
+            # First line MUST be hello handshake
+            while b"\n" not in buf:
+                if self._stopped.is_set():
+                    return
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                buf += chunk
+            first_line, buf = buf.split(b"\n", 1)
+            hello = json.loads(first_line.decode("utf-8"))
+            if hello.get("type") != "hello":
+                logger.warning(f"QMT bridge rejected peer {addr}: expected hello frame")
+                return
+            if self.auth_token and str(hello.get("auth_token") or "") != self.auth_token:
+                logger.warning(f"QMT bridge rejected peer {addr}: invalid auth_token")
+                return
+
+            with self._conn_lock:
+                incoming_started_at = float(hello.get("started_at") or 0.0)
+                current_started_at = float(self._hello_info.get("started_at") or 0.0)
+                if (
+                    self._client_sock is not None
+                    and self._client_authenticated
+                    and current_started_at > 0
+                    and incoming_started_at < current_started_at
+                ):
+                    logger.warning(
+                        f"QMT bridge rejected stale peer {addr}: started_at={incoming_started_at} < active={current_started_at}"
+                    )
+                    return
+                old_sock = self._client_sock
+                self._conn_generation += 1
+                my_generation = self._conn_generation
+                self._client_sock = conn
+                self._client_peer = addr
+                self._client_authenticated = True
+                self._hello_info = dict(hello)
+                self._last_seen_monotonic = time.monotonic()
+            authenticated = True
+            if old_sock is not None and old_sock is not conn:
+                logger.info("QMT bridge replacing previous peer connection with newer connection")
+                try:
+                    old_sock.close()
+                except Exception:
+                    pass
+                self._fail_all_pending(QmtBridgeDisconnectedError("QMT bridge connection replaced"))
+
+            logger.info(
+                f"QMT embedded bridge handshake OK: peer={addr[0]}:{addr[1]}, account_id={hello.get('account_id', '')}, pid={hello.get('pid')}"
+            )
+
+            conn.settimeout(1.0)
+            while not self._stopped.is_set():
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    self._last_seen_monotonic = time.monotonic()
+                    try:
+                        msg = json.loads(raw_line.decode("utf-8"))
+                    except Exception as exc:
+                        logger.warning(f"QMT bridge malformed JSON frame: {exc}")
+                        continue
+                    self._handle_message(msg)
+                try:
+                    chunk = conn.recv(65536)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+        except Exception as exc:
+            if not self._stopped.is_set():
+                logger.warning(f"QMT embedded bridge reader error ({addr[0]}:{addr[1]}): {exc}")
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if authenticated:
+                is_current = False
+                with self._conn_lock:
+                    if self._client_sock is conn and self._conn_generation == my_generation:
+                        self._client_sock = None
+                        self._client_peer = None
+                        self._client_authenticated = False
+                        is_current = True
+                if is_current:
+                    logger.warning(f"QMT embedded bridge disconnected: {addr[0]}:{addr[1]}")
+                    self._fail_all_pending(QmtBridgeDisconnectedError("QMT embedded bridge disconnected"))
+                    self._notify_disconnected()
+
+    def _close_client_if_current(self, sock: socket.socket, *, notify: bool) -> None:
+        was_current = False
+        with self._conn_lock:
+            if self._client_sock is sock:
+                self._client_sock = None
+                self._client_peer = None
+                self._client_authenticated = False
+                was_current = True
+        try:
+            sock.close()
+        except Exception:
+            pass
+        if was_current and notify:
+            self._fail_all_pending(QmtBridgeDisconnectedError("QMT embedded bridge disconnected"))
+            self._notify_disconnected()
+
+    def _handle_message(self, msg: dict[str, Any]) -> None:
+        msg_type = msg.get("type")
+        if msg_type == "resp":
+            req_id = str(msg.get("id") or "")
+            with self._pending_lock:
+                waiter = self._pending.get(req_id)
+            if waiter is not None:
+                waiter.response = msg
+                waiter.event.set()
+            return
+        if msg_type == "event":
+            self._dispatch_event(msg)
+            return
+        if msg_type == "heartbeat":
+            if msg.get("account_id"):
+                self._hello_info["account_id"] = msg["account_id"]
+            return
+
+    def _fail_all_pending(self, error: Exception) -> None:
+        with self._pending_lock:
+            waiters = list(self._pending.values())
+            self._pending.clear()
+        for waiter in waiters:
+            waiter.error = error
+            waiter.event.set()
+
+
+class FileQmtBridgeHub(QmtBridgeHub):
+    """Atomic file-queue bridge hub sharing the exact same JSON protocol (no network required)."""
+
+    def __init__(
+        self,
+        io_dir: str | os.PathLike[str],
+        *,
+        request_timeout_seconds: float = 10.0,
+        heartbeat_timeout_seconds: float = 15.0,
+        poll_interval_ms: int = 50,
+    ):
+        super().__init__(
+            backend_name=XTQuantBackend.EMBEDDED_FILE.value,
+            request_timeout_seconds=request_timeout_seconds,
+            heartbeat_timeout_seconds=heartbeat_timeout_seconds,
+        )
+        self.io_dir = Path(io_dir)
+        self.req_dir = self.io_dir / "req"
+        self.resp_dir = self.io_dir / "resp"
+        self.events_dir = self.io_dir / "events"
+        self.heartbeat_file = self.io_dir / "heartbeat.json"
+        self.poll_interval_seconds = max(0.01, float(poll_interval_ms) / 1000.0)
+        self._poll_thread: threading.Thread | None = None
+        self._event_date: str = ""
+        self._event_offset: int = 0
+        self._was_connected = False
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self.req_dir.mkdir(parents=True, exist_ok=True)
+        self.resp_dir.mkdir(parents=True, exist_ok=True)
+        self.events_dir.mkdir(parents=True, exist_ok=True)
+        self._stopped.clear()
+        self._event_date = datetime.now().strftime("%Y%m%d")
+        ev_file = self._current_events_file(self._event_date)
+        self._event_offset = ev_file.stat().st_size if ev_file.exists() else 0
+        self._started = True
+        self._poll_thread = threading.Thread(
+            target=self._poll_loop,
+            name="qmt-bridge-file-poller",
+            daemon=True,
+        )
+        self._poll_thread.start()
+        logger.info(f"QMT embedded file bridge watching {self.io_dir}")
+
+    def shutdown(self) -> None:
+        self._stopped.set()
+        self._started = False
+        if self._poll_thread is not None and self._poll_thread.is_alive():
+            self._poll_thread.join(timeout=2.0)
+        logger.info("QMT embedded file bridge stopped")
+
+    def is_connected(self) -> bool:
+        if not self.heartbeat_file.exists():
+            return False
+        try:
+            raw = self.heartbeat_file.read_text(encoding="utf-8")
+            hb = json.loads(raw)
+            hb_ts = float(hb.get("ts") or 0.0)
+            age = abs(time.time() - hb_ts) if hb_ts > 0 else (time.time() - self.heartbeat_file.stat().st_mtime)
+            if age <= self.heartbeat_timeout_seconds:
+                self._hello_info.update({k: v for k, v in hb.items() if k in {"account_id", "py_version", "pid"}})
+                self._last_seen_monotonic = time.monotonic()
+                return True
+        except Exception:
+            pass
+        return False
+
+    def status_info(self) -> dict[str, Any]:
+        info = super().status_info()
+        info["io_dir"] = str(self.io_dir)
+        return info
+
+    def request(
+        self,
+        op: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> Any:
+        if not self._started:
+            self.start()
+        if not self.is_connected():
+            raise QmtBridgeDisconnectedError(
+                f"QMT embedded file bridge heartbeat stale or missing in {self.io_dir}"
+            )
+        req_id = uuid.uuid4().hex
+        req_tmp = self.req_dir / f"{req_id}.json.tmp"
+        req_final = self.req_dir / f"{req_id}.json"
+        resp_file = self.resp_dir / f"{req_id}.json"
+
+        payload = json.dumps(
+            {"type": "req", "id": req_id, "op": op, "params": params or {}, "ts": time.time()},
+            ensure_ascii=False,
+            default=str,
+        )
+        req_tmp.write_text(payload, encoding="utf-8")
+        os.replace(req_tmp, req_final)
+
+        effective_timeout = self.request_timeout_seconds if timeout is None else max(0.1, float(timeout))
+        deadline = time.monotonic() + effective_timeout
+        while time.monotonic() < deadline:
+            if self._stopped.is_set():
+                raise QmtBridgeDisconnectedError("QMT embedded file bridge shut down")
+            if resp_file.exists():
+                try:
+                    raw = resp_file.read_text(encoding="utf-8")
+                    resp = json.loads(raw)
+                except Exception:
+                    time.sleep(0.01)
+                    continue
+                try:
+                    resp_file.unlink()
+                except OSError:
+                    pass
+                if not resp.get("ok"):
+                    raise QmtBridgeError(
+                        str(resp.get("error") or f"QMT file bridge op '{op}' failed"),
+                        error_code=str(resp.get("error_code") or "QMT_BRIDGE_OP_FAILED"),
+                    )
+                return resp.get("data")
+            time.sleep(self.poll_interval_seconds)
+
+        try:
+            if req_final.exists():
+                req_final.unlink()
+        except OSError:
+            pass
+        raise QmtBridgeTimeoutError(f"QMT embedded file bridge request '{op}' timed out after {effective_timeout:.1f}s")
+
+    def _current_events_file(self, ymd: str) -> Path:
+        return self.events_dir / f"events_{ymd}.jsonl"
+
+    def _poll_loop(self) -> None:
+        while not self._stopped.is_set():
+            try:
+                now_connected = self.is_connected()
+                if self._was_connected and not now_connected:
+                    self._notify_disconnected()
+                self._was_connected = now_connected
+
+                today = datetime.now().strftime("%Y%m%d")
+                if today != self._event_date:
+                    self._event_date = today
+                    self._event_offset = 0
+                ev_file = self._current_events_file(today)
+                if ev_file.exists():
+                    size = ev_file.stat().st_size
+                    if size < self._event_offset:
+                        self._event_offset = 0
+                    if size > self._event_offset:
+                        with ev_file.open("rb") as handle:
+                            handle.seek(self._event_offset)
+                            chunk = handle.read()
+                        if b"\n" in chunk:
+                            last_nl = chunk.rfind(b"\n")
+                            complete = chunk[: last_nl + 1]
+                            self._event_offset += len(complete)
+                            for line in complete.decode("utf-8", errors="replace").splitlines():
+                                line = line.strip()
+                                if not line:
+                                    continue
+                                try:
+                                    msg = json.loads(line)
+                                except Exception:
+                                    continue
+                                if msg.get("type") == "event":
+                                    self._dispatch_event(msg)
+            except Exception as exc:
+                logger.warning(f"QMT file bridge poll error: {exc}")
+            time.sleep(self.poll_interval_seconds)
+
+
+def create_qmt_bridge_hub(settings: Settings) -> QmtBridgeHub | None:
+    if settings.xtquant.mode == XTQuantMode.MOCK:
+        return None
+    backend = settings.xtquant.backend
+    bridge_cfg = settings.xtquant.bridge
+    if backend == XTQuantBackend.EMBEDDED_SOCKET:
+        hub = SocketQmtBridgeHub(
+            host=bridge_cfg.host,
+            port=bridge_cfg.port,
+            auth_token=bridge_cfg.auth_token,
+            request_timeout_seconds=bridge_cfg.request_timeout_seconds,
+            heartbeat_timeout_seconds=bridge_cfg.heartbeat_timeout_seconds,
+        )
+        hub.start()
+        return hub
+    if backend == XTQuantBackend.EMBEDDED_FILE:
+        hub = FileQmtBridgeHub(
+            io_dir=bridge_cfg.io_dir,
+            request_timeout_seconds=bridge_cfg.request_timeout_seconds,
+            heartbeat_timeout_seconds=bridge_cfg.heartbeat_timeout_seconds,
+            poll_interval_ms=bridge_cfg.poll_interval_ms,
+        )
+        hub.start()
+        return hub
+    return None

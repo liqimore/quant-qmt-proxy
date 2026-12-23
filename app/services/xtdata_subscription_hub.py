@@ -8,8 +8,9 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Iterator
 
-from app.config import Settings, XTQuantMode
+from app.config import Settings, XTQuantBackend, XTQuantMode
 from app.services.contracts import QuoteSubscriptionSpec, WholeQuoteSubscriptionSpec
+from app.services.qmt_bridge_server import QmtBridgeError, QmtBridgeHub
 from app.services.xtdata_gateway import (
     XTQUANT_DATA_AVAILABLE,
     XtDataGateway,
@@ -48,18 +49,31 @@ class SubscriptionRecord:
 class XtDataSubscriptionHub:
     STREAM_CLOSED = object()
 
-    def __init__(self, settings: Settings, gateway: XtDataGateway):
+    def __init__(
+        self,
+        settings: Settings,
+        gateway: XtDataGateway,
+        bridge_hub: QmtBridgeHub | None = None,
+    ):
         self.settings = settings
         self.gateway = gateway
+        self._bridge_hub = bridge_hub
         self._lock = threading.RLock()
         self._runner_lock = threading.Lock()
         self._subscriptions: dict[str, SubscriptionRecord] = {}
+        self._bridge_unregisters: dict[str, list[Callable[[], None]]] = {}
         self._runner_started = False
         self._runner_thread: threading.Thread | None = None
         self._runner_last_error: str | None = None
 
+    def _use_bridge(self) -> bool:
+        return (
+            self.settings.xtquant.mode != XTQuantMode.MOCK
+            and self.settings.xtquant.backend in {XTQuantBackend.EMBEDDED_SOCKET, XTQuantBackend.EMBEDDED_FILE}
+        )
+
     def _start_runtime_if_needed(self) -> None:
-        if self.settings.xtquant.mode == XTQuantMode.MOCK:
+        if self.settings.xtquant.mode == XTQuantMode.MOCK or self._use_bridge():
             return
         if not XTQUANT_DATA_AVAILABLE:
             return
@@ -340,6 +354,9 @@ class XtDataSubscriptionHub:
     def _subscribe_native_quote(self, record: SubscriptionRecord) -> None:
         if self.settings.xtquant.mode == XTQuantMode.MOCK:
             return
+        if self._use_bridge():
+            self._subscribe_bridge_quote(record)
+            return
         if not XTQUANT_DATA_AVAILABLE:
             raise DataServiceException("xtquant.xtdata is unavailable", error_code="XTDATA_UNAVAILABLE")
         self._start_runtime_if_needed()
@@ -369,8 +386,79 @@ class XtDataSubscriptionHub:
             self._unsubscribe_native(record)
             raise
 
+    def _subscribe_bridge_quote(self, record: SubscriptionRecord) -> None:
+        self.gateway.ensure_ready()
+        if self._bridge_hub is None:
+            raise DataServiceException("QMT embedded bridge hub is not configured", error_code="XTDATA_UNAVAILABLE")
+
+        def callback(payload: dict[str, Any]) -> None:
+            for event in self._normalize_payload(record.period, payload):
+                self._fanout(record.subscription_id, event)
+
+        unregisters: list[Callable[[], None]] = []
+        try:
+            for symbol in record.symbols:
+                resp = self._bridge_hub.request(
+                    "subscribe_quote",
+                    {
+                        "stock_code": symbol,
+                        "period": record.period,
+                        "dividend_type": record.adjust_type,
+                    },
+                )
+                subid = int((resp or {}).get("sub_id", -1)) if isinstance(resp, dict) else int(resp or -1)
+                if subid <= 0:
+                    raise DataServiceException("bridge quote subscription failed", error_code="SUBSCRIPTION_FAILED")
+                record.native_subids.append(subid)
+                unregisters.append(self._bridge_hub.register_quote_listener(subid, callback))
+            with self._lock:
+                self._bridge_unregisters[record.subscription_id] = unregisters
+            logger.info(
+                f"bridge quote subscription ready: id={record.subscription_id}, subids={record.native_subids}"
+            )
+        except Exception as exc:
+            for fn in unregisters:
+                try:
+                    fn()
+                except Exception:
+                    pass
+            self._unsubscribe_native(record)
+            if isinstance(exc, QmtBridgeError):
+                raise DataServiceException(str(exc), error_code="XTDATA_UNAVAILABLE") from exc
+            raise
+
+    def _subscribe_bridge_whole_quote(self, record: SubscriptionRecord) -> None:
+        self.gateway.ensure_ready()
+        if self._bridge_hub is None:
+            raise DataServiceException("QMT embedded bridge hub is not configured", error_code="XTDATA_UNAVAILABLE")
+
+        def callback(payload: dict[str, Any]) -> None:
+            for event in self._normalize_payload("tick", payload):
+                self._fanout(record.subscription_id, event)
+
+        try:
+            resp = self._bridge_hub.request(
+                "subscribe_whole_quote",
+                {"code_list": record.markets or ["SH", "SZ"]},
+            )
+            subid = int((resp or {}).get("sub_id", -1)) if isinstance(resp, dict) else int(resp or -1)
+            if subid <= 0:
+                raise DataServiceException("bridge whole-quote subscription failed", error_code="SUBSCRIPTION_FAILED")
+            record.native_subids = [subid]
+            unregister = self._bridge_hub.register_quote_listener(subid, callback)
+            with self._lock:
+                self._bridge_unregisters[record.subscription_id] = [unregister]
+            logger.info(
+                f"bridge whole-quote subscription ready: id={record.subscription_id}, subids={record.native_subids}"
+            )
+        except QmtBridgeError as exc:
+            raise DataServiceException(str(exc), error_code="XTDATA_UNAVAILABLE") from exc
+
     def _subscribe_native_whole_quote(self, record: SubscriptionRecord) -> None:
         if self.settings.xtquant.mode == XTQuantMode.MOCK:
+            return
+        if self._use_bridge():
+            self._subscribe_bridge_whole_quote(record)
             return
         if not XTQUANT_DATA_AVAILABLE:
             raise DataServiceException("xtquant.xtdata is unavailable", error_code="XTDATA_UNAVAILABLE")
@@ -390,6 +478,22 @@ class XtDataSubscriptionHub:
 
     def _unsubscribe_native(self, record: SubscriptionRecord) -> None:
         if self.settings.xtquant.mode == XTQuantMode.MOCK:
+            return
+        if self._use_bridge():
+            with self._lock:
+                unregisters = self._bridge_unregisters.pop(record.subscription_id, [])
+            for fn in unregisters:
+                try:
+                    fn()
+                except Exception:
+                    pass
+            if self._bridge_hub is not None and self._bridge_hub.is_connected():
+                for subid in list(record.native_subids):
+                    try:
+                        self._bridge_hub.request("unsubscribe_quote", {"sub_id": subid}, timeout=3.0)
+                    except Exception as exc:
+                        logger.warning(f"bridge unsubscribe_quote failed for {subid}: {exc}")
+            record.native_subids = []
             return
         if not XTQUANT_DATA_AVAILABLE:
             return

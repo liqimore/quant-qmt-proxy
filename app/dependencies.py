@@ -9,6 +9,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import Settings, XTQuantMode, get_settings
 from app.services.market_data_service import MarketDataService
+from app.services.qmt_bridge_server import QmtBridgeHub, create_qmt_bridge_hub
 from app.services.reference_data_service import ReferenceDataService
 from app.services.trading_event_hub import TradingEventHub
 from app.services.trading_session_manager import TradingSessionManager
@@ -20,6 +21,7 @@ from app.utils.logger import logger
 
 security = HTTPBearer(auto_error=False)
 
+_qmt_bridge_hub: QmtBridgeHub | None = None
 _xtdata_gateway: XtDataGateway | None = None
 _subscription_hub: XtDataSubscriptionHub | None = None
 _market_data_service: MarketDataService | None = None
@@ -29,17 +31,28 @@ _trading_event_hub: TradingEventHub | None = None
 _trading_session_manager: TradingSessionManager | None = None
 
 
+def get_qmt_bridge_hub(settings: Settings = Depends(get_settings)) -> QmtBridgeHub | None:
+    global _qmt_bridge_hub
+    if _qmt_bridge_hub is None:
+        _qmt_bridge_hub = create_qmt_bridge_hub(settings)
+    return _qmt_bridge_hub
+
+
 def get_xtdata_gateway(settings: Settings = Depends(get_settings)) -> XtDataGateway:
     global _xtdata_gateway
     if _xtdata_gateway is None:
-        _xtdata_gateway = XtDataGateway(settings)
+        _xtdata_gateway = XtDataGateway(settings, bridge_hub=get_qmt_bridge_hub(settings))
     return _xtdata_gateway
 
 
 def get_subscription_hub(settings: Settings = Depends(get_settings)) -> XtDataSubscriptionHub:
     global _subscription_hub
     if _subscription_hub is None:
-        _subscription_hub = XtDataSubscriptionHub(settings, get_xtdata_gateway(settings))
+        _subscription_hub = XtDataSubscriptionHub(
+            settings,
+            get_xtdata_gateway(settings),
+            bridge_hub=get_qmt_bridge_hub(settings),
+        )
     return _subscription_hub
 
 
@@ -77,7 +90,11 @@ def get_trading_event_hub() -> TradingEventHub:
 def get_trading_session_manager(settings: Settings = Depends(get_settings)) -> TradingSessionManager:
     global _trading_session_manager
     if _trading_session_manager is None:
-        _trading_session_manager = TradingSessionManager(settings, get_trading_event_hub())
+        _trading_session_manager = TradingSessionManager(
+            settings,
+            get_trading_event_hub(),
+            bridge_hub=get_qmt_bridge_hub(settings),
+        )
     return _trading_session_manager
 
 
@@ -127,6 +144,7 @@ def is_real_trading_allowed(settings: Settings = Depends(get_settings)) -> bool:
 
 
 def reset_services() -> None:
+    global _qmt_bridge_hub
     global _xtdata_gateway
     global _subscription_hub
     global _market_data_service
@@ -145,7 +163,13 @@ def reset_services() -> None:
             _trading_session_manager.shutdown()
         except Exception:
             pass
+    if _qmt_bridge_hub is not None:
+        try:
+            _qmt_bridge_hub.shutdown()
+        except Exception:
+            pass
 
+    _qmt_bridge_hub = None
     _xtdata_gateway = None
     _subscription_hub = None
     _market_data_service = None

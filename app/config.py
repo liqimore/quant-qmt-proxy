@@ -19,6 +19,23 @@ class XTQuantMode(str, Enum):
     PROD = "prod"
 
 
+class XTQuantBackend(str, Enum):
+    XTQUANT = "xtquant"
+    EMBEDDED_SOCKET = "embedded_socket"
+    EMBEDDED_FILE = "embedded_file"
+
+
+class XTQuantBridgeConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 18600
+    auth_token: str = ""
+    request_timeout_seconds: float = 10.0
+    order_ack_timeout_seconds: float = 5.0
+    heartbeat_timeout_seconds: float = 15.0
+    io_dir: str = r"C:\qmt_bridge_io"
+    poll_interval_ms: int = 50
+
+
 class AccountKind(str, Enum):
     MOCK = "mock"
     SIMULATED = "simulated"
@@ -76,6 +93,8 @@ class XTQuantTradingConfig(BaseModel):
 
 class XTQuantConfig(BaseModel):
     mode: XTQuantMode = XTQuantMode.MOCK
+    backend: XTQuantBackend = XTQuantBackend.XTQUANT
+    bridge: XTQuantBridgeConfig = Field(default_factory=XTQuantBridgeConfig)
     data: XTQuantDataConfig = Field(default_factory=XTQuantDataConfig)
     trading: XTQuantTradingConfig = Field(default_factory=XTQuantTradingConfig)
 
@@ -173,6 +192,18 @@ def _normalize_mode(mode: str | None) -> str:
     return normalized
 
 
+def _normalize_backend(value: str | None) -> str:
+    normalized = (value or "xtquant").strip().lower()
+    if normalized not in {"xtquant", "embedded_socket", "embedded_file"}:
+        if value is None or not str(value).strip():
+            return "xtquant"
+        raise ConfigurationException(
+            f"invalid xtquant backend: {value}",
+            "INVALID_XTQUANT_BACKEND",
+        )
+    return normalized
+
+
 def _normalize_app_servers(value: str | None) -> str:
     normalized = (value or "all").strip().lower()
     if normalized not in {"all", "grpc", "rest"}:
@@ -219,9 +250,20 @@ def load_config(
     api_keys_override = os.getenv("APP_API_KEYS")
     debug_override = os.getenv("APP_DEBUG")
     enable_prod_orders_override = os.getenv("APP_ENABLE_PROD_ORDERS")
+    xtquant_backend_override = os.getenv("XTQUANT_BACKEND")
+    bridge_host_override = os.getenv("QMT_BRIDGE_HOST")
+    bridge_port_override = os.getenv("QMT_BRIDGE_PORT")
+    bridge_token_override = os.getenv("QMT_BRIDGE_TOKEN")
+    bridge_io_dir_override = os.getenv("QMT_BRIDGE_IO_DIR")
     xtquant_config = config_data.get("xtquant", {})
+    xtquant_bridge_config = xtquant_config.get("bridge", {})
     xtquant_data_config = xtquant_config.get("data", {})
     xtquant_trading_config = xtquant_config.get("trading", {})
+    resolved_backend = _normalize_backend(
+        xtquant_backend_override
+        or mode_config.get("xtquant_backend")
+        or xtquant_config.get("backend", "xtquant")
+    )
 
     resolved_api_keys = (
         [item.strip() for item in api_keys_override.split(",") if item.strip()]
@@ -274,6 +316,27 @@ def load_config(
         },
         "xtquant": {
             "mode": mode_config.get("xtquant_mode", resolved_mode),
+            "backend": resolved_backend,
+            "bridge": {
+                "host": bridge_host_override or xtquant_bridge_config.get("host", "127.0.0.1"),
+                "port": int(bridge_port_override or xtquant_bridge_config.get("port", 18600)),
+                "auth_token": (
+                    bridge_token_override
+                    if bridge_token_override is not None
+                    else xtquant_bridge_config.get("auth_token", "")
+                ),
+                "request_timeout_seconds": float(
+                    xtquant_bridge_config.get("request_timeout_seconds", 10.0)
+                ),
+                "order_ack_timeout_seconds": float(
+                    xtquant_bridge_config.get("order_ack_timeout_seconds", 5.0)
+                ),
+                "heartbeat_timeout_seconds": float(
+                    xtquant_bridge_config.get("heartbeat_timeout_seconds", 15.0)
+                ),
+                "io_dir": bridge_io_dir_override or xtquant_bridge_config.get("io_dir", r"C:\qmt_bridge_io"),
+                "poll_interval_ms": int(xtquant_bridge_config.get("poll_interval_ms", 50)),
+            },
             "data": {
                 "path": xtquant_data_config.get("path", "./data"),
                 "config_path": xtquant_data_config.get("config_path", "./xtquant/config"),

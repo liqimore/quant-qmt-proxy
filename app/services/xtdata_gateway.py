@@ -7,8 +7,9 @@ import time
 from datetime import datetime, timedelta
 from typing import Any
 
-from app.config import Settings, XTQuantMode
+from app.config import Settings, XTQuantBackend, XTQuantMode
 from app.services.contracts import FinancialDataQuery, KlineHistoryQuery, L2Query, TickHistoryQuery, TradingCalendarQuery
+from app.services.qmt_bridge_server import QmtBridgeError, QmtBridgeHub
 from app.utils.exceptions import DataServiceException
 from app.utils.helpers import validate_stock_code
 from app.utils.logger import logger
@@ -158,8 +159,9 @@ def normalize_sequence(value: Any) -> list[Any]:
 
 
 class XtDataGateway:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, bridge_hub: QmtBridgeHub | None = None):
         self.settings = settings
+        self._bridge_hub = bridge_hub
         self._initialized = False
         self._connect_lock = threading.RLock()
         self._connect_thread: threading.Thread | None = None
@@ -169,6 +171,24 @@ class XtDataGateway:
 
     def _is_mock_mode(self) -> bool:
         return self.settings.xtquant.mode == XTQuantMode.MOCK
+
+    def _use_bridge(self) -> bool:
+        return (
+            not self._is_mock_mode()
+            and self.settings.xtquant.backend in {XTQuantBackend.EMBEDDED_SOCKET, XTQuantBackend.EMBEDDED_FILE}
+        )
+
+    def _bridge_request(self, op: str, params: dict[str, Any] | None = None) -> Any:
+        if self._bridge_hub is None:
+            raise DataServiceException(
+                "QMT embedded bridge hub is not configured",
+                error_code="XTDATA_UNAVAILABLE",
+            )
+        try:
+            return self._bridge_hub.request(op, params)
+        except QmtBridgeError as exc:
+            error_code = "XTDATA_UNAVAILABLE" if exc.error_code in {"QMT_BRIDGE_DISCONNECTED", "QMT_BRIDGE_TIMEOUT"} else exc.error_code
+            raise DataServiceException(str(exc), error_code=error_code) from exc
 
     def _configure_xtdata(self) -> None:
         if not XTQUANT_DATA_AVAILABLE:
@@ -216,7 +236,7 @@ class XtDataGateway:
         return thread
 
     def _try_initialize(self) -> None:
-        if self._is_mock_mode():
+        if self._is_mock_mode() or self._use_bridge():
             self._initialized = False
             return
         if not XTQUANT_DATA_AVAILABLE:
@@ -235,6 +255,8 @@ class XtDataGateway:
     def is_ready(self) -> bool:
         if self._is_mock_mode():
             return True
+        if self._use_bridge():
+            return self._bridge_hub is not None and self._bridge_hub.is_connected()
         if not self._initialized:
             return False
         if XTQUANT_DATA_AVAILABLE and xtdata is not None and hasattr(xtdata, "get_client"):
@@ -252,6 +274,13 @@ class XtDataGateway:
 
     def ensure_ready(self) -> None:
         if self._is_mock_mode():
+            return
+        if self._use_bridge():
+            if self._bridge_hub is None or not self._bridge_hub.is_connected():
+                raise DataServiceException(
+                    f"QMT embedded bridge ({self.settings.xtquant.backend.value}) is not connected; start qmt_bridge inside QMT",
+                    error_code="XTDATA_UNAVAILABLE",
+                )
             return
         if self.is_ready():
             return
@@ -284,6 +313,21 @@ class XtDataGateway:
         if self._is_mock_mode():
             return self._mock_kline_history(normalized_query)
         self.ensure_ready()
+        if self._use_bridge():
+            raw = self._bridge_request(
+                "get_market_data_ex_ori",
+                {
+                    "fields": normalized_query.fields or KLINE_FIELDS,
+                    "symbols": normalized_query.symbols,
+                    "period": normalized_query.period,
+                    "start_time": normalized_query.start_time,
+                    "end_time": normalized_query.end_time,
+                    "count": -1,
+                    "dividend_type": normalized_query.adjust_type,
+                    "fill_data": normalized_query.fill_data,
+                },
+            )
+            return self._format_bridge_kline_history(raw, normalized_query.symbols, normalized_query.fields)
         raw = xtdata.get_market_data(
             field_list=normalized_query.fields,
             stock_list=normalized_query.symbols,
@@ -301,6 +345,21 @@ class XtDataGateway:
         if self._is_mock_mode():
             return self._mock_tick_history(symbols)
         self.ensure_ready()
+        if self._use_bridge():
+            raw = self._bridge_request(
+                "get_market_data_ex_ori",
+                {
+                    "fields": query.fields or TICK_FIELDS,
+                    "symbols": symbols,
+                    "period": "tick",
+                    "start_time": query.start_time,
+                    "end_time": query.end_time,
+                    "count": -1,
+                    "dividend_type": query.adjust_type,
+                    "fill_data": False,
+                },
+            )
+            return self._format_bridge_tick_history(raw, symbols, query.fields)
         raw = xtdata.get_market_data(
             field_list=query.fields,
             stock_list=symbols,
@@ -318,7 +377,10 @@ class XtDataGateway:
         if self._is_mock_mode():
             return [{"symbol": symbol, "tick": self._mock_tick_payload(symbol)} for symbol in normalized_symbols]
         self.ensure_ready()
-        raw = xtdata.get_full_tick(normalized_symbols)
+        if self._use_bridge():
+            raw = self._bridge_request("get_full_tick", {"symbols": normalized_symbols})
+        else:
+            raw = xtdata.get_full_tick(normalized_symbols)
         return [
             {"symbol": symbol, "tick": self._normalize_tick_payload(payload)}
             for symbol, payload in (raw or {}).items()
@@ -339,6 +401,17 @@ class XtDataGateway:
                 for table_name in query.table_names
             ]
         self.ensure_ready()
+        if self._use_bridge():
+            raw = self._bridge_request(
+                "get_raw_financial_data",
+                {
+                    "symbols": symbols,
+                    "table_names": query.table_names,
+                    "start_time": query.start_time,
+                    "end_time": query.end_time,
+                },
+            )
+            return list(raw or [])
         raw = xtdata.get_financial_data(
             symbols,
             table_list=query.table_names,
@@ -368,7 +441,10 @@ class XtDataGateway:
         if self._is_mock_mode():
             return {"symbol": normalized_symbol, "fields": {"InstrumentID": normalized_symbol, "InstrumentName": f"Mock {normalized_symbol}"}}
         self.ensure_ready()
-        detail = xtdata.get_instrument_detail(normalized_symbol, iscomplete=complete) or {}
+        if self._use_bridge():
+            detail = self._bridge_request("get_instrument_detail", {"symbol": normalized_symbol}) or {}
+        else:
+            detail = xtdata.get_instrument_detail(normalized_symbol, iscomplete=complete) or {}
         return {"symbol": normalized_symbol, "fields": {str(k): str(normalize_scalar(v)) for k, v in detail.items()}}
 
     def get_trading_calendar(self, query: TradingCalendarQuery) -> dict[str, Any]:
@@ -379,6 +455,16 @@ class XtDataGateway:
                 "dates": [(base + timedelta(days=offset)).strftime("%Y%m%d") for offset in range(5)],
             }
         self.ensure_ready()
+        if self._use_bridge():
+            dates = self._bridge_request(
+                "get_trading_dates",
+                {
+                    "market": query.market,
+                    "start_time": query.start_time,
+                    "end_time": query.end_time,
+                },
+            )
+            return {"market": query.market, "dates": [str(item) for item in (dates or [])]}
         try:
             dates = xtdata.get_trading_calendar(query.market, query.start_time, query.end_time)
         except RuntimeError as exc:
@@ -397,7 +483,10 @@ class XtDataGateway:
                 "components": [{"symbol": "000001.SZ", "weight": 0.1}, {"symbol": "600000.SH", "weight": 0.2}],
             }
         self.ensure_ready()
-        data = xtdata.get_index_weight(index_code) or {}
+        if self._use_bridge():
+            data = self._bridge_request("get_weight_in_index", {"index_code": index_code}) or {}
+        else:
+            data = xtdata.get_index_weight(index_code) or {}
         components = [
             {"symbol": str(symbol), "weight": safe_float(weight)}
             for symbol, weight in data.items()
@@ -408,6 +497,9 @@ class XtDataGateway:
         if self._is_mock_mode():
             return [{"sector_name": "Mock Sector", "symbols": ["000001.SZ", "600000.SH"]}]
         self.ensure_ready()
+        if self._use_bridge():
+            raw = self._bridge_request("get_sector_list", {}) or []
+            return list(raw)
         sectors = xtdata.get_sector_list() or []
         result = []
         for sector_name in sectors:
@@ -423,6 +515,11 @@ class XtDataGateway:
         if self._is_mock_mode():
             return [{"symbol": symbol, "quote": self._mock_tick_payload(symbol)} for symbol in symbols]
         self.ensure_ready()
+        if self._use_bridge():
+            raise DataServiceException(
+                "L2 quote is not supported in embedded bridge mode",
+                error_code="FEATURE_NOT_SUPPORTED",
+            )
         items = []
         for symbol in symbols:
             payload = xtdata.get_l2_quote(stock_code=symbol, start_time=query.start_time, end_time=query.end_time)
@@ -439,6 +536,11 @@ class XtDataGateway:
         if self._is_mock_mode():
             return [{"symbol": symbol, "orders": [self._mock_l2_order()]} for symbol in symbols]
         self.ensure_ready()
+        if self._use_bridge():
+            raise DataServiceException(
+                "L2 order is not supported in embedded bridge mode",
+                error_code="FEATURE_NOT_SUPPORTED",
+            )
         items = []
         for symbol in symbols:
             payload = xtdata.get_l2_order(stock_code=symbol, start_time=query.start_time, end_time=query.end_time)
@@ -451,6 +553,11 @@ class XtDataGateway:
         if self._is_mock_mode():
             return [{"symbol": symbol, "transactions": [self._mock_l2_transaction()]} for symbol in symbols]
         self.ensure_ready()
+        if self._use_bridge():
+            raise DataServiceException(
+                "L2 transaction is not supported in embedded bridge mode",
+                error_code="FEATURE_NOT_SUPPORTED",
+            )
         items = []
         for symbol in symbols:
             payload = xtdata.get_l2_transaction(
@@ -466,6 +573,74 @@ class XtDataGateway:
                 }
             )
         return items
+
+    def _format_bridge_kline_history(
+        self,
+        data: Any,
+        symbols: list[str],
+        requested_fields: list[str],
+    ) -> list[dict[str, Any]]:
+        """Format ContextInfo.get_market_data_ex_ori dict-of-lists into kline response rows."""
+        if not isinstance(data, dict) or not data:
+            return []
+        key_lookup = {str(k).strip().upper(): k for k in data.keys()}
+        result: list[dict[str, Any]] = []
+        for symbol in symbols:
+            norm = symbol.strip().upper()
+            raw_key = key_lookup.get(norm)
+            if raw_key is None:
+                continue
+            col_map = data.get(raw_key)
+            if not isinstance(col_map, dict) or not col_map:
+                continue
+            times = col_map.get("time") or col_map.get("stime") or []
+            n = len(times)
+            bars: list[dict[str, Any]] = []
+            for idx in range(n):
+                bar: dict[str, Any] = {"time_ms": to_epoch_ms(times[idx])}
+                for field_name, values in col_map.items():
+                    if field_name in {"time", "stime"} or not isinstance(values, list) or idx >= len(values):
+                        continue
+                    mapped_field = "settle" if field_name in {"settelementPrice", "settlementPrice"} else field_name
+                    key = self._snake_case_field(mapped_field)
+                    if key in {"volume", "open_interest", "suspend_flag"}:
+                        bar[key] = safe_int(values[idx])
+                    else:
+                        bar[key] = safe_float(values[idx])
+                bars.append(bar)
+            result.append({"symbol": norm, "fields": requested_fields or KLINE_FIELDS, "bars": bars})
+        return result
+
+    def _format_bridge_tick_history(
+        self,
+        data: Any,
+        symbols: list[str],
+        requested_fields: list[str],
+    ) -> list[dict[str, Any]]:
+        if not isinstance(data, dict) or not data:
+            return []
+        key_lookup = {str(k).strip().upper(): k for k in data.keys()}
+        result: list[dict[str, Any]] = []
+        for symbol in symbols:
+            norm = symbol.strip().upper()
+            raw_key = key_lookup.get(norm)
+            if raw_key is None:
+                continue
+            col_map = data.get(raw_key)
+            if not isinstance(col_map, dict) or not col_map:
+                continue
+            times = col_map.get("time") or col_map.get("stime") or []
+            n = len(times)
+            ticks: list[dict[str, Any]] = []
+            for idx in range(n):
+                row = {
+                    field_name: values[idx]
+                    for field_name, values in col_map.items()
+                    if isinstance(values, list) and idx < len(values)
+                }
+                ticks.append(self._normalize_tick_payload(row))
+            result.append({"symbol": norm, "fields": requested_fields or TICK_FIELDS, "ticks": ticks})
+        return result
 
     def _format_kline_history(
         self,
