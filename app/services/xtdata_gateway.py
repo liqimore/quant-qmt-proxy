@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -73,24 +74,64 @@ def normalize_scalar(value: Any) -> Any:
     return value
 
 
+def safe_float(value: Any, default: float = 0.0) -> float:
+    normalized = normalize_scalar(value)
+    if normalized in (None, ""):
+        return default
+    try:
+        result = float(normalized)
+    except (TypeError, ValueError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+def safe_int(value: Any, default: int = 0) -> int:
+    normalized = normalize_scalar(value)
+    if normalized in (None, ""):
+        return default
+    if isinstance(normalized, bool):
+        return int(normalized)
+    try:
+        numeric = float(normalized)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(numeric):
+        return default
+    return int(numeric)
+
+
+def _parse_date_or_datetime(value: str | None, fallback: str = "20250101") -> datetime:
+    raw = (value or "").strip() or fallback
+    for fmt in ("%Y%m%d%H%M%S", "%Y%m%d", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    return datetime.strptime(fallback, "%Y%m%d")
+
+
 def to_epoch_ms(value: Any) -> int:
     value = normalize_scalar(value)
-    if value in (None, ""):
-        return int(time.time() * 1000)
+    if value in (None, "", 0, 0.0):
+        return 0
     if isinstance(value, datetime):
         return int(value.timestamp() * 1000)
     if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            return 0
         if value > 1_000_000_000_000:
             return int(value)
         if value > 1_000_000_000:
             return int(float(value) * 1000)
-    value_str = str(value)
-    for fmt in ("%Y%m%d%H%M%S", "%Y%m%d"):
+    value_str = str(value).strip()
+    if not value_str or value_str == "0":
+        return 0
+    for fmt in ("%Y%m%d%H%M%S", "%Y%m%d", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
         try:
             return int(datetime.strptime(value_str, fmt).timestamp() * 1000)
         except ValueError:
             continue
-    return int(time.time() * 1000)
+    return 0
 
 
 def normalize_sequence(value: Any) -> list[Any]:
@@ -191,13 +232,31 @@ class XtDataGateway:
             if thread.is_alive():
                 logger.warning("xtdata connect attempt timed out; waiting for current attempt to finish")
 
+    def is_ready(self) -> bool:
+        if self._is_mock_mode():
+            return True
+        if not self._initialized:
+            return False
+        if XTQUANT_DATA_AVAILABLE and xtdata is not None and hasattr(xtdata, "get_client"):
+            try:
+                client = xtdata.get_client()
+                if client is None or (hasattr(client, "is_connected") and not client.is_connected()):
+                    self._initialized = False
+                    self._last_connect_error = "xtdata client connection lost"
+                    return False
+            except Exception as exc:
+                self._initialized = False
+                self._last_connect_error = str(exc)
+                return False
+        return True
+
     def ensure_ready(self) -> None:
         if self._is_mock_mode():
             return
-        if self._initialized:
+        if self.is_ready():
             return
         with self._connect_lock:
-            if not self._initialized:
+            if not self.is_ready():
                 self._try_initialize()
         if not self._initialized:
             reason = f": {self._last_connect_error}" if self._last_connect_error else ""
@@ -207,29 +266,44 @@ class XtDataGateway:
                 error_code="XTDATA_UNAVAILABLE",
             )
 
+    @staticmethod
+    def _normalize_symbols(symbols: list[str]) -> list[str]:
+        return [symbol.strip().upper() for symbol in symbols if isinstance(symbol, str) and symbol.strip()]
+
     def get_kline_history(self, query: KlineHistoryQuery) -> list[dict[str, Any]]:
-        if self._is_mock_mode():
-            return self._mock_kline_history(query)
-        self.ensure_ready()
-        raw = xtdata.get_market_data(
-            field_list=query.fields,
-            stock_list=query.symbols,
+        symbols = self._normalize_symbols(query.symbols)
+        normalized_query = KlineHistoryQuery(
+            symbols=symbols,
             period=query.period,
             start_time=query.start_time,
             end_time=query.end_time,
-            count=-1,
-            dividend_type=query.adjust_type,
+            fields=query.fields,
+            adjust_type=query.adjust_type,
             fill_data=query.fill_data,
         )
-        return self._format_kline_history(raw, query.symbols, query.fields)
+        if self._is_mock_mode():
+            return self._mock_kline_history(normalized_query)
+        self.ensure_ready()
+        raw = xtdata.get_market_data(
+            field_list=normalized_query.fields,
+            stock_list=normalized_query.symbols,
+            period=normalized_query.period,
+            start_time=normalized_query.start_time,
+            end_time=normalized_query.end_time,
+            count=-1,
+            dividend_type=normalized_query.adjust_type,
+            fill_data=normalized_query.fill_data,
+        )
+        return self._format_kline_history(raw, normalized_query.symbols, normalized_query.fields)
 
     def get_tick_history(self, query: TickHistoryQuery) -> list[dict[str, Any]]:
+        symbols = self._normalize_symbols(query.symbols)
         if self._is_mock_mode():
-            return self._mock_tick_history(query.symbols)
+            return self._mock_tick_history(symbols)
         self.ensure_ready()
         raw = xtdata.get_market_data(
             field_list=query.fields,
-            stock_list=query.symbols,
+            stock_list=symbols,
             period="tick",
             start_time=query.start_time,
             end_time=query.end_time,
@@ -237,19 +311,22 @@ class XtDataGateway:
             dividend_type=query.adjust_type,
             fill_data=False,
         )
-        return self._format_tick_history(raw, query.symbols, query.fields)
+        return self._format_tick_history(raw, symbols, query.fields)
 
     def get_full_tick_snapshot(self, symbols: list[str]) -> list[dict[str, Any]]:
+        normalized_symbols = self._normalize_symbols(symbols)
         if self._is_mock_mode():
-            return [{"symbol": symbol, "tick": self._mock_tick_payload(symbol)} for symbol in symbols]
+            return [{"symbol": symbol, "tick": self._mock_tick_payload(symbol)} for symbol in normalized_symbols]
         self.ensure_ready()
-        raw = xtdata.get_full_tick(symbols)
+        raw = xtdata.get_full_tick(normalized_symbols)
         return [
             {"symbol": symbol, "tick": self._normalize_tick_payload(payload)}
             for symbol, payload in (raw or {}).items()
+            if payload is not None
         ]
 
     def get_financial_data(self, query: FinancialDataQuery) -> list[dict[str, Any]]:
+        symbols = self._normalize_symbols(query.symbols)
         if self._is_mock_mode():
             return [
                 {
@@ -258,12 +335,12 @@ class XtDataGateway:
                     "columns": ["date", "value"],
                     "rows": [{"date": "20241231", "value": "100"}],
                 }
-                for symbol in query.symbols
+                for symbol in symbols
                 for table_name in query.table_names
             ]
         self.ensure_ready()
         raw = xtdata.get_financial_data(
-            query.symbols,
+            symbols,
             table_list=query.table_names,
             start_time=query.start_time,
             end_time=query.end_time,
@@ -287,15 +364,16 @@ class XtDataGateway:
         return items
 
     def get_instrument_detail(self, symbol: str, complete: bool = False) -> dict[str, Any]:
+        normalized_symbol = symbol.strip().upper()
         if self._is_mock_mode():
-            return {"symbol": symbol, "fields": {"InstrumentID": symbol, "InstrumentName": f"Mock {symbol}"}}
+            return {"symbol": normalized_symbol, "fields": {"InstrumentID": normalized_symbol, "InstrumentName": f"Mock {normalized_symbol}"}}
         self.ensure_ready()
-        detail = xtdata.get_instrument_detail(symbol, iscomplete=complete) or {}
-        return {"symbol": symbol, "fields": {str(k): str(normalize_scalar(v)) for k, v in detail.items()}}
+        detail = xtdata.get_instrument_detail(normalized_symbol, iscomplete=complete) or {}
+        return {"symbol": normalized_symbol, "fields": {str(k): str(normalize_scalar(v)) for k, v in detail.items()}}
 
     def get_trading_calendar(self, query: TradingCalendarQuery) -> dict[str, Any]:
         if self._is_mock_mode():
-            base = datetime.strptime(query.start_time or "20250101", "%Y%m%d")
+            base = _parse_date_or_datetime(query.start_time, "20250101")
             return {
                 "market": query.market,
                 "dates": [(base + timedelta(days=offset)).strftime("%Y%m%d") for offset in range(5)],
@@ -309,7 +387,7 @@ class XtDataGateway:
                     "trading calendar is not supported by the current QMT client",
                     error_code="FEATURE_NOT_SUPPORTED",
                 ) from exc
-            raise
+            raise DataServiceException(f"xtdata get_trading_calendar failed: {exc}", error_code="XTDATA_UNAVAILABLE") from exc
         return {"market": query.market, "dates": [str(item) for item in (dates or [])]}
 
     def get_index_weight(self, index_code: str) -> dict[str, Any]:
@@ -321,7 +399,7 @@ class XtDataGateway:
         self.ensure_ready()
         data = xtdata.get_index_weight(index_code) or {}
         components = [
-            {"symbol": str(symbol), "weight": float(normalize_scalar(weight))}
+            {"symbol": str(symbol), "weight": safe_float(weight)}
             for symbol, weight in data.items()
         ]
         return {"index_code": index_code, "components": components}
@@ -341,36 +419,40 @@ class XtDataGateway:
         return result
 
     def get_l2_quote(self, query: L2Query) -> list[dict[str, Any]]:
+        symbols = self._normalize_symbols(query.symbols)
         if self._is_mock_mode():
-            return [{"symbol": symbol, "quote": self._mock_tick_payload(symbol)} for symbol in query.symbols]
+            return [{"symbol": symbol, "quote": self._mock_tick_payload(symbol)} for symbol in symbols]
         self.ensure_ready()
         items = []
-        for symbol in query.symbols:
+        for symbol in symbols:
             payload = xtdata.get_l2_quote(stock_code=symbol, start_time=query.start_time, end_time=query.end_time)
             records = normalize_sequence(payload)
             if not records:
                 continue
             for record in records:
-                items.append({"symbol": symbol, "quote": self._normalize_tick_payload(record)})
+                if record is not None:
+                    items.append({"symbol": symbol, "quote": self._normalize_tick_payload(record)})
         return items
 
     def get_l2_order(self, query: L2Query) -> list[dict[str, Any]]:
+        symbols = self._normalize_symbols(query.symbols)
         if self._is_mock_mode():
-            return [{"symbol": symbol, "orders": [self._mock_l2_order()]} for symbol in query.symbols]
+            return [{"symbol": symbol, "orders": [self._mock_l2_order()]} for symbol in symbols]
         self.ensure_ready()
         items = []
-        for symbol in query.symbols:
+        for symbol in symbols:
             payload = xtdata.get_l2_order(stock_code=symbol, start_time=query.start_time, end_time=query.end_time)
             records = normalize_sequence(payload)
-            items.append({"symbol": symbol, "orders": [self._normalize_l2_order(item) for item in records]})
+            items.append({"symbol": symbol, "orders": [self._normalize_l2_order(item) for item in records if item is not None]})
         return items
 
     def get_l2_transaction(self, query: L2Query) -> list[dict[str, Any]]:
+        symbols = self._normalize_symbols(query.symbols)
         if self._is_mock_mode():
-            return [{"symbol": symbol, "transactions": [self._mock_l2_transaction()]} for symbol in query.symbols]
+            return [{"symbol": symbol, "transactions": [self._mock_l2_transaction()]} for symbol in symbols]
         self.ensure_ready()
         items = []
-        for symbol in query.symbols:
+        for symbol in symbols:
             payload = xtdata.get_l2_transaction(
                 stock_code=symbol,
                 start_time=query.start_time,
@@ -378,7 +460,10 @@ class XtDataGateway:
             )
             records = normalize_sequence(payload)
             items.append(
-                {"symbol": symbol, "transactions": [self._normalize_l2_transaction(item) for item in records]}
+                {
+                    "symbol": symbol,
+                    "transactions": [self._normalize_l2_transaction(item) for item in records if item is not None],
+                }
             )
         return items
 
@@ -393,9 +478,17 @@ class XtDataGateway:
         result: list[dict[str, Any]] = []
         first_frame = next(iter(data.values()))
         columns = list(getattr(first_frame, "columns", []))
+        index_lookup = (
+            {str(idx).strip().upper(): idx for idx in first_frame.index}
+            if hasattr(first_frame, "index")
+            else {}
+        )
         for symbol in symbols:
-            if hasattr(first_frame, "index") and symbol not in first_frame.index:
+            normalized_symbol = symbol.strip().upper()
+            row_key = index_lookup.get(normalized_symbol)
+            if index_lookup and row_key is None:
                 continue
+            lookup_symbol = row_key if row_key is not None else normalized_symbol
             bars: list[dict[str, Any]] = []
             for column in columns:
                 bar = {"time_ms": to_epoch_ms(column)}
@@ -403,17 +496,16 @@ class XtDataGateway:
                     if field not in data:
                         continue
                     try:
-                        value = data[field].loc[symbol, column]
+                        value = data[field].loc[lookup_symbol, column]
                     except Exception:
                         continue
-                    normalized = normalize_scalar(value)
                     key = self._snake_case_field(field)
                     if key in {"volume", "open_interest", "suspend_flag"}:
-                        bar[key] = int(normalized or 0)
+                        bar[key] = safe_int(value)
                     else:
-                        bar[key] = float(normalized or 0.0)
+                        bar[key] = safe_float(value)
                 bars.append(bar)
-            result.append({"symbol": symbol, "fields": requested_fields or KLINE_FIELDS, "bars": bars})
+            result.append({"symbol": normalized_symbol, "fields": requested_fields or KLINE_FIELDS, "bars": bars})
         return result
 
     def _format_tick_history(
@@ -445,9 +537,30 @@ class XtDataGateway:
             result.append({"symbol": symbol, "fields": requested_fields or TICK_FIELDS, "ticks": ticks})
         return result
 
+    def _empty_tick_payload(self) -> dict[str, Any]:
+        return {
+            "time_ms": 0,
+            "last_price": 0.0,
+            "open": 0.0,
+            "high": 0.0,
+            "low": 0.0,
+            "last_close": 0.0,
+            "amount": 0.0,
+            "volume": 0,
+            "pvolume": 0,
+            "open_int": 0,
+            "stock_status": 0,
+            "last_settlement_price": 0.0,
+            "ask_price": [],
+            "bid_price": [],
+            "ask_vol": [],
+            "bid_vol": [],
+            "transaction_num": 0,
+        }
+
     def _normalize_tick_payload(self, payload: Any) -> dict[str, Any]:
         if payload is None:
-            return self._mock_tick_payload("UNKNOWN")
+            return self._empty_tick_payload()
         if hasattr(payload, "to_dict"):
             try:
                 payload = payload.to_dict()
@@ -457,61 +570,61 @@ class XtDataGateway:
             payload = dict(payload)
         return {
             "time_ms": to_epoch_ms(payload.get("time")),
-            "last_price": float(normalize_scalar(payload.get("lastPrice", payload.get("last_price", 0.0))) or 0.0),
-            "open": float(normalize_scalar(payload.get("open", 0.0)) or 0.0),
-            "high": float(normalize_scalar(payload.get("high", 0.0)) or 0.0),
-            "low": float(normalize_scalar(payload.get("low", 0.0)) or 0.0),
-            "last_close": float(normalize_scalar(payload.get("lastClose", payload.get("last_close", 0.0))) or 0.0),
-            "amount": float(normalize_scalar(payload.get("amount", 0.0)) or 0.0),
-            "volume": int(normalize_scalar(payload.get("volume", 0)) or 0),
-            "pvolume": int(normalize_scalar(payload.get("pvolume", 0)) or 0),
-            "open_int": int(normalize_scalar(payload.get("openInt", payload.get("open_int", 0))) or 0),
-            "stock_status": int(normalize_scalar(payload.get("stockStatus", payload.get("stock_status", 0))) or 0),
-            "last_settlement_price": float(
-                normalize_scalar(payload.get("lastSettlementPrice", payload.get("last_settlement_price", 0.0))) or 0.0
+            "last_price": safe_float(payload.get("lastPrice", payload.get("last_price", 0.0))),
+            "open": safe_float(payload.get("open", 0.0)),
+            "high": safe_float(payload.get("high", 0.0)),
+            "low": safe_float(payload.get("low", 0.0)),
+            "last_close": safe_float(payload.get("lastClose", payload.get("last_close", 0.0))),
+            "amount": safe_float(payload.get("amount", 0.0)),
+            "volume": safe_int(payload.get("volume", 0)),
+            "pvolume": safe_int(payload.get("pvolume", 0)),
+            "open_int": safe_int(payload.get("openInt", payload.get("open_int", 0))),
+            "stock_status": safe_int(payload.get("stockStatus", payload.get("stock_status", 0))),
+            "last_settlement_price": safe_float(
+                payload.get("lastSettlementPrice", payload.get("last_settlement_price", 0.0))
             ),
             "ask_price": [
-                float(normalize_scalar(item) or 0.0)
-                for item in payload.get("askPrice", payload.get("ask_price", []))
+                safe_float(item)
+                for item in normalize_sequence(payload.get("askPrice", payload.get("ask_price", [])))
             ],
             "bid_price": [
-                float(normalize_scalar(item) or 0.0)
-                for item in payload.get("bidPrice", payload.get("bid_price", []))
+                safe_float(item)
+                for item in normalize_sequence(payload.get("bidPrice", payload.get("bid_price", [])))
             ],
-            "ask_vol": [int(normalize_scalar(item) or 0) for item in payload.get("askVol", payload.get("ask_vol", []))],
-            "bid_vol": [int(normalize_scalar(item) or 0) for item in payload.get("bidVol", payload.get("bid_vol", []))],
-            "transaction_num": int(
-                normalize_scalar(payload.get("transactionNum", payload.get("transaction_num", 0))) or 0
+            "ask_vol": [safe_int(item) for item in normalize_sequence(payload.get("askVol", payload.get("ask_vol", [])))],
+            "bid_vol": [safe_int(item) for item in normalize_sequence(payload.get("bidVol", payload.get("bid_vol", [])))],
+            "transaction_num": safe_int(
+                payload.get("transactionNum", payload.get("transaction_num", 0))
             ),
         }
 
     def _normalize_l2_order(self, payload: Any) -> dict[str, Any]:
         return {
             "time_ms": to_epoch_ms(payload.get("time")),
-            "price": float(normalize_scalar(payload.get("price", 0.0)) or 0.0),
-            "volume": int(normalize_scalar(payload.get("volume", 0)) or 0),
-            "entrust_no": int(normalize_scalar(payload.get("entrustNo", payload.get("entrust_no", 0))) or 0),
-            "entrust_type": int(normalize_scalar(payload.get("entrustType", payload.get("entrust_type", 0))) or 0),
-            "entrust_direction": int(
-                normalize_scalar(payload.get("entrustDirection", payload.get("entrust_direction", 0))) or 0
+            "price": safe_float(payload.get("price", 0.0)),
+            "volume": safe_int(payload.get("volume", 0)),
+            "entrust_no": safe_int(payload.get("entrustNo", payload.get("entrust_no", 0))),
+            "entrust_type": safe_int(payload.get("entrustType", payload.get("entrust_type", 0))),
+            "entrust_direction": safe_int(
+                payload.get("entrustDirection", payload.get("entrust_direction", 0))
             ),
         }
 
     def _normalize_l2_transaction(self, payload: Any) -> dict[str, Any]:
         return {
             "time_ms": to_epoch_ms(payload.get("time")),
-            "price": float(normalize_scalar(payload.get("price", 0.0)) or 0.0),
-            "volume": int(normalize_scalar(payload.get("volume", 0)) or 0),
-            "amount": float(normalize_scalar(payload.get("amount", 0.0)) or 0.0),
-            "trade_index": int(normalize_scalar(payload.get("tradeIndex", payload.get("trade_index", 0))) or 0),
-            "buy_no": int(normalize_scalar(payload.get("buyNo", payload.get("buy_no", 0))) or 0),
-            "sell_no": int(normalize_scalar(payload.get("sellNo", payload.get("sell_no", 0))) or 0),
-            "trade_type": int(normalize_scalar(payload.get("tradeType", payload.get("trade_type", 0))) or 0),
-            "trade_flag": int(normalize_scalar(payload.get("tradeFlag", payload.get("trade_flag", 0))) or 0),
+            "price": safe_float(payload.get("price", 0.0)),
+            "volume": safe_int(payload.get("volume", 0)),
+            "amount": safe_float(payload.get("amount", 0.0)),
+            "trade_index": safe_int(payload.get("tradeIndex", payload.get("trade_index", 0))),
+            "buy_no": safe_int(payload.get("buyNo", payload.get("buy_no", 0))),
+            "sell_no": safe_int(payload.get("sellNo", payload.get("sell_no", 0))),
+            "trade_type": safe_int(payload.get("tradeType", payload.get("trade_type", 0))),
+            "trade_flag": safe_int(payload.get("tradeFlag", payload.get("trade_flag", 0))),
         }
 
     def _mock_kline_history(self, query: KlineHistoryQuery) -> list[dict[str, Any]]:
-        base = datetime.strptime(query.start_time or "20250101", "%Y%m%d")
+        base = _parse_date_or_datetime(query.start_time, "20250101")
         items = []
         for symbol in query.symbols:
             if not validate_stock_code(symbol):
@@ -596,4 +709,8 @@ class XtDataGateway:
 
     def _is_feature_not_supported_error(self, exc: RuntimeError) -> bool:
         message = str(exc).lower()
-        return "function not realize" in message or "errorid" in message
+        return (
+            "function not realize" in message
+            or "not implemented" in message
+            or "not supported" in message
+        )

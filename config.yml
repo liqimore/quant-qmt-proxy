@@ -20,7 +20,7 @@ grpc:
   enabled: true
   host: "0.0.0.0"
   port: 50051
-  max_workers: 10
+  max_workers: 64
   max_message_length: 52428800
 
 xtquant:

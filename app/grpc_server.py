@@ -168,8 +168,10 @@ class RequestLoggingServerInterceptor(grpc.ServerInterceptor):
                 start = time.perf_counter()
                 summary = self._request_summary(request)
                 logger.info(f"gRPC stream started: id={request_id}, method={method}, {summary}")
+                inner_stream = None
                 try:
-                    for item in handler.unary_stream(request, context):
+                    inner_stream = handler.unary_stream(request, context)
+                    for item in inner_stream:
                         yield item
                     duration_ms = (time.perf_counter() - start) * 1000
                     logger.info(
@@ -181,6 +183,10 @@ class RequestLoggingServerInterceptor(grpc.ServerInterceptor):
                         f"gRPC stream failed: id={request_id}, method={method}, status={self._status_name(context)}, duration_ms={duration_ms:.2f}, error={exc}, {summary}"
                     )
                     raise
+                finally:
+                    close = getattr(inner_stream, "close", None)
+                    if callable(close):
+                        close()
 
             return grpc.unary_stream_rpc_method_handler(
                 unary_stream,
@@ -213,18 +219,28 @@ def create_grpc_server(settings: Settings | None = None) -> grpc.Server:
         ],
     )
 
+    market_data_service = get_market_data_service(settings)
+    reference_data_service = get_reference_data_service(settings)
+    trading_manager = get_trading_session_manager(settings)
+
     data_pb2_grpc.add_DataServiceServicer_to_server(
         DataGrpcService(
-            market_data_service=get_market_data_service(settings),
-            reference_data_service=get_reference_data_service(settings),
+            market_data_service=market_data_service,
+            reference_data_service=reference_data_service,
         ),
         server,
     )
     trading_pb2_grpc.add_TradingServiceServicer_to_server(
-        TradingGrpcService(get_trading_session_manager(settings)),
+        TradingGrpcService(trading_manager),
         server,
     )
-    health_pb2_grpc.add_HealthServicer_to_server(HealthGrpcService(), server)
+    health_pb2_grpc.add_HealthServicer_to_server(
+        HealthGrpcService(
+            xtdata_gateway=getattr(market_data_service, "gateway", None),
+            trading_manager=trading_manager,
+        ),
+        server,
+    )
 
     server_address = f"{settings.grpc_host}:{settings.grpc_port}"
     bound_port = server.add_insecure_port(server_address)
@@ -245,6 +261,18 @@ def serve(settings: Settings | None = None) -> None:
         server.wait_for_termination()
     except KeyboardInterrupt:
         logger.info("gRPC server stopping")
+    finally:
+        try:
+            market_data_service = get_market_data_service(settings)
+            hub = getattr(market_data_service, "subscription_hub", None)
+            if hub is not None:
+                hub.shutdown()
+        except Exception as exc:
+            logger.error(f"failed to shutdown subscription hub: {exc}")
+        try:
+            get_trading_session_manager(settings).shutdown()
+        except Exception as exc:
+            logger.error(f"failed to shutdown trading manager: {exc}")
         server.stop(grace=5)
 
 

@@ -40,10 +40,10 @@ def serialize_data(data: Any) -> Any:
         return data
 
 
-def validate_stock_code(stock_code: str) -> bool:
+def validate_stock_code(stock_code: str, *, require_market: bool = False) -> bool:
     """验证股票代码格式
     支持格式:
-    - A股: 000001.SZ, 600000.SH
+    - A股: 000001.SZ, 600000.SH, 430047.BJ
     - 港股: 00700.HK
     - 期货等其他格式
     """
@@ -74,6 +74,8 @@ def validate_stock_code(stock_code: str) -> bool:
         
         return True
     else:
+        if require_market:
+            return False
         # 没有市场后缀，只检查是否为数字且长度合理
         if not stock_code.isdigit():
             return False

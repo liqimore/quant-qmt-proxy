@@ -53,11 +53,14 @@ def configure_logging(
     if _configured_signature == config_signature and _configured_sink_ids:
         return logger
 
-    for sink_id in list(_configured_sink_ids):
-        try:
-            logger.remove(sink_id)
-        except ValueError:
-            pass
+    if _configured_signature is None:
+        logger.remove()
+    else:
+        for sink_id in list(_configured_sink_ids):
+            try:
+                logger.remove(sink_id)
+            except ValueError:
+                pass
     _configured_sink_ids.clear()
 
     _ensure_parent_dir(log_file)

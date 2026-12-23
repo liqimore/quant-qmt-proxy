@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import threading
 import time
 import uuid
@@ -36,6 +37,9 @@ class TradingSession:
 
 
 class TradingSessionManager:
+    VALID_ORDER_SIDES = {23, 24}
+    VALID_PRICE_TYPES = {5, 11, 42, 43, 44, 45, 46, 47, 48}
+    TERMINAL_ORDER_STATUS_CODES = {53, 54, 56, 57}
     CANCEL_MARKET_MAP = {
         "SH": 0,
         "SHA": 0,
@@ -80,6 +84,12 @@ class TradingSessionManager:
             opened_at_ms=int(time.time() * 1000),
         )
         with self._lock:
+            max_sessions = self.settings.xtquant.trading.max_sessions
+            if max_sessions > 0 and len(self._sessions) >= max_sessions:
+                raise TradingServiceException(
+                    f"active trading session limit reached: max_sessions={max_sessions}",
+                    "MAX_SESSIONS_EXCEEDED",
+                )
             self._sessions[session_id] = session
         try:
             if is_real:
@@ -167,24 +177,42 @@ class TradingSessionManager:
     def get_stock_positions(self, session_id: str) -> list[dict[str, Any]]:
         session = self._get_session(session_id)
         if session.gateway:
-            positions = session.gateway.query_stock_positions() or []
+            positions = self._call_gateway(session, "query_stock_positions", session.gateway.query_stock_positions) or []
             return [self._convert_position(item) for item in positions]
         return [self._mock_position(session.account_id)]
 
     def get_stock_orders(self, session_id: str, cancelable_only: bool = False) -> list[dict[str, Any]]:
         session = self._get_session(session_id)
         if session.gateway:
-            orders = [self._convert_order(item) for item in (session.gateway.query_stock_orders(cancelable_only) or [])]
+            raw_orders = self._call_gateway(
+                session,
+                "query_stock_orders",
+                session.gateway.query_stock_orders,
+                cancelable_only,
+            ) or []
+            orders = [self._convert_order(item) for item in raw_orders]
             with self._lock:
-                session.orders = {order["order_id"]: order for order in orders}
+                if cancelable_only:
+                    for order in orders:
+                        session.orders[order["order_id"]] = order
+                else:
+                    session.orders = {order["order_id"]: order for order in orders}
             return orders
         with self._lock:
-            return list(session.orders.values())
+            orders = list(session.orders.values())
+        if cancelable_only:
+            return [
+                order
+                for order in orders
+                if int(order.get("order_status_code", 0) or 0) not in self.TERMINAL_ORDER_STATUS_CODES
+            ]
+        return orders
 
     def get_stock_trades(self, session_id: str) -> list[dict[str, Any]]:
         session = self._get_session(session_id)
         if session.gateway:
-            trades = [self._convert_trade(item) for item in (session.gateway.query_stock_trades() or [])]
+            raw_trades = self._call_gateway(session, "query_stock_trades", session.gateway.query_stock_trades) or []
+            trades = [self._convert_trade(item) for item in raw_trades]
             with self._lock:
                 session.trades = trades
             return trades
@@ -193,18 +221,7 @@ class TradingSessionManager:
 
     def submit_stock_order(self, command: SubmitStockOrderCommand) -> dict[str, Any]:
         session = self._get_session(command.session_id)
-        if not validate_stock_code(command.stock_code):
-            raise TradingServiceException(f"invalid stock code: {command.stock_code}", "INVALID_STOCK_CODE")
-
-        if session.mode == XTQuantMode.MOCK.value:
-            order = self._build_mock_order(session, command)
-            self._publish_event(command.session_id, "order_update", order)
-            logger.info(
-                f"submitted mock order: session_id={command.session_id}, account_id={session.account_id}, stock_code={command.stock_code}, volume={command.volume}, price_type={command.price_type}"
-            )
-            return order
-
-        if not session.orders_enabled:
+        if session.mode != XTQuantMode.MOCK.value and not session.orders_enabled:
             logger.warning(
                 f"order rejected by session policy: session_id={command.session_id}, account_id={session.account_id}, mode={session.mode}, account_kind={session.account_kind}"
             )
@@ -213,35 +230,71 @@ class TradingSessionManager:
                 "ORDERS_DISABLED",
             )
 
-        if not session.gateway:
-            raise TradingServiceException("session is not connected to xttrader", "TRADER_NOT_CONNECTED")
+        stock_code = (command.stock_code or "").strip().upper()
+        if not validate_stock_code(stock_code, require_market=True):
+            raise TradingServiceException(f"invalid stock code: {command.stock_code}", "INVALID_STOCK_CODE")
+        self._validate_order_command(command)
 
-        order_id = session.gateway.order_stock(
-            stock_code=command.stock_code,
-            order_type=command.side,
-            order_volume=command.volume,
+        normalized_command = SubmitStockOrderCommand(
+            session_id=command.session_id,
+            stock_code=stock_code,
+            side=command.side,
             price_type=command.price_type,
+            volume=command.volume,
             price=float(command.price or 0.0),
             strategy_name=command.strategy_name,
             order_remark=command.order_remark,
         )
+
+        if session.mode == XTQuantMode.MOCK.value:
+            order = self._build_mock_order(session, normalized_command)
+            self._publish_event(command.session_id, "order_update", order)
+            logger.info(
+                f"submitted mock order: session_id={command.session_id}, account_id={session.account_id}, stock_code={stock_code}, volume={normalized_command.volume}, price_type={normalized_command.price_type}"
+            )
+            return order
+
+        if not session.gateway:
+            raise TradingServiceException("session is not connected to xttrader", "TRADER_NOT_CONNECTED")
+
+        order_id = self._call_gateway(
+            session,
+            "order_stock",
+            session.gateway.order_stock,
+            stock_code=normalized_command.stock_code,
+            order_type=normalized_command.side,
+            order_volume=normalized_command.volume,
+            price_type=normalized_command.price_type,
+            price=normalized_command.price,
+            strategy_name=normalized_command.strategy_name,
+            order_remark=normalized_command.order_remark,
+        )
+        if not isinstance(order_id, int) or order_id <= 0:
+            logger.error(
+                f"xttrader order_stock failed: session_id={command.session_id}, account_id={session.account_id}, stock_code={stock_code}, returned_order_id={order_id}"
+            )
+            raise TradingServiceException(
+                f"order submission failed at xttrader: order_id={order_id}",
+                "ORDER_SUBMIT_FAILED",
+            )
+
         order = {
             "account_id": session.account_id,
-            "stock_code": command.stock_code,
+            "stock_code": normalized_command.stock_code,
             "instrument_name": "",
             "order_id": str(order_id),
             "order_sysid": "",
             "order_time_ms": int(time.time() * 1000),
-            "order_type": command.side,
-            "order_volume": command.volume,
-            "price_type": command.price_type,
-            "price": float(command.price or 0.0),
+            "order_type": normalized_command.side,
+            "order_volume": normalized_command.volume,
+            "price_type": normalized_command.price_type,
+            "price": normalized_command.price,
             "traded_volume": 0,
             "traded_price": 0.0,
             "order_status_code": 50,
             "status_msg": "submitted",
-            "strategy_name": command.strategy_name,
-            "order_remark": command.order_remark,
+            "strategy_name": normalized_command.strategy_name,
+            "order_remark": normalized_command.order_remark,
             "direction": "",
             "offset_flag": "",
             "secu_account": session.account_id,
@@ -250,7 +303,7 @@ class TradingSessionManager:
             session.orders[order["order_id"]] = order
         self._publish_event(command.session_id, "order_update", order)
         logger.info(
-            f"submitted real order: session_id={command.session_id}, account_id={session.account_id}, order_id={order['order_id']}, stock_code={command.stock_code}, volume={command.volume}, price_type={command.price_type}"
+            f"submitted real order: session_id={command.session_id}, account_id={session.account_id}, order_id={order['order_id']}, stock_code={normalized_command.stock_code}, volume={normalized_command.volume}, price_type={normalized_command.price_type}"
         )
         return order
 
@@ -283,7 +336,24 @@ class TradingSessionManager:
             raise TradingServiceException("session is not connected to xttrader", "TRADER_NOT_CONNECTED")
 
         if command.order_id:
-            result = session.gateway.cancel_order_stock(int(command.order_id))
+            try:
+                parsed_order_id = int(str(command.order_id).strip())
+            except (TypeError, ValueError) as exc:
+                raise TradingServiceException(
+                    f"invalid order_id: {command.order_id}",
+                    "INVALID_ORDER_ID",
+                ) from exc
+            if parsed_order_id <= 0:
+                raise TradingServiceException(
+                    f"order_id must be a positive integer: {command.order_id}",
+                    "INVALID_ORDER_ID",
+                )
+            result = self._call_gateway(
+                session,
+                "cancel_order_stock",
+                session.gateway.cancel_order_stock,
+                parsed_order_id,
+            )
         else:
             if not command.market or not command.order_sysid:
                 raise TradingServiceException(
@@ -291,18 +361,17 @@ class TradingSessionManager:
                     "CANCEL_TARGET_REQUIRED",
                 )
             normalized_market = self._normalize_cancel_market(command.market)
-            result = session.gateway.cancel_order_stock_sysid(normalized_market, command.order_sysid)
+            result = self._call_gateway(
+                session,
+                "cancel_order_stock_sysid",
+                session.gateway.cancel_order_stock_sysid,
+                normalized_market,
+                command.order_sysid,
+            )
 
         success = result == 0
-        if success and command.order_id:
-            with self._lock:
-                order = session.orders.get(command.order_id)
-                if order:
-                    order["order_status_code"] = 54
-                    order["status_msg"] = "cancelled"
-                    self._publish_event(command.session_id, "order_update", order)
         logger.info(
-            f"cancel order result: session_id={command.session_id}, account_id={session.account_id}, success={success}, order_id={command.order_id or ''}, order_sysid={command.order_sysid or ''}"
+            f"cancel order request result: session_id={command.session_id}, account_id={session.account_id}, accepted={success}, raw_result={result}, order_id={command.order_id or ''}, order_sysid={command.order_sysid or ''}"
         )
         return success
 
@@ -398,7 +467,12 @@ class TradingSessionManager:
 
     def _query_asset(self, session: TradingSession) -> dict[str, Any]:
         if session.gateway:
-            asset = session.gateway.query_stock_asset()
+            asset = self._call_gateway(session, "query_stock_asset", session.gateway.query_stock_asset)
+            if asset is None:
+                raise TradingServiceException(
+                    f"xttrader returned empty asset for account {session.account_id}",
+                    "ASSET_UNAVAILABLE",
+                )
             return self._convert_asset(asset, session.account_id)
         return {
             "account_id": session.account_id,
@@ -407,6 +481,62 @@ class TradingSessionManager:
             "market_value": 800000.0,
             "total_asset": 1800000.0,
             "fetch_balance": 900000.0,
+        }
+
+    def _validate_order_command(self, command: SubmitStockOrderCommand) -> None:
+        if command.side not in self.VALID_ORDER_SIDES:
+            raise TradingServiceException(
+                f"invalid order side: {command.side} (expected 23=BUY or 24=SELL)",
+                "INVALID_ORDER_SIDE",
+            )
+        if not isinstance(command.volume, int) or command.volume <= 0:
+            raise TradingServiceException(
+                f"order volume must be a positive integer: {command.volume}",
+                "INVALID_ORDER_VOLUME",
+            )
+        if command.price_type not in self.VALID_PRICE_TYPES:
+            raise TradingServiceException(
+                f"invalid price_type: {command.price_type}",
+                "INVALID_PRICE_TYPE",
+            )
+        price = float(command.price or 0.0)
+        if not math.isfinite(price) or price < 0.0:
+            raise TradingServiceException(
+                f"order price must be a finite non-negative number: {command.price}",
+                "INVALID_ORDER_PRICE",
+            )
+        if command.price_type == 11 and price <= 0.0:
+            raise TradingServiceException(
+                f"fixed-price order requires price > 0: {command.price}",
+                "INVALID_ORDER_PRICE",
+            )
+
+    def _call_gateway(self, session: TradingSession, operation: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if not session.gateway or not getattr(session.gateway, "connected", True):
+            raise TradingServiceException(
+                f"xttrader session is disconnected during {operation}",
+                "TRADER_NOT_CONNECTED",
+            )
+        try:
+            return fn(*args, **kwargs)
+        except TradingServiceException:
+            raise
+        except RuntimeError as exc:
+            message = str(exc)
+            code = "TRADER_NOT_CONNECTED" if ("尚未连接" in message or "not connected" in message.lower()) else "XTTRADER_ERROR"
+            raise TradingServiceException(f"xttrader {operation} failed: {message}", code) from exc
+        except Exception as exc:
+            raise TradingServiceException(f"xttrader {operation} error: {exc}", "XTTRADER_ERROR") from exc
+
+    def health_summary(self) -> dict[str, Any]:
+        with self._lock:
+            sessions = list(self._sessions.values())
+        real_sessions = [s for s in sessions if s.is_real]
+        disconnected_real = [s.session_id for s in real_sessions if not s.gateway or not getattr(s.gateway, "connected", False)]
+        return {
+            "active_sessions": len(sessions),
+            "real_sessions": len(real_sessions),
+            "disconnected_real_sessions": len(disconnected_real),
         }
 
     def _serialize_session(self, session: TradingSession) -> dict[str, Any]:
@@ -557,6 +687,17 @@ class TradingSessionManager:
             logger.info(f"ignored gateway event for inactive session: session_id={session_id}, event_type={event_type}")
             return
 
+        if event_type == "disconnected":
+            self._publish_event(
+                session_id,
+                "account_status",
+                {
+                    "account_id": session.account_id,
+                    "account_type": 0,
+                    "status_code": -1,
+                },
+            )
+            return
         if event_type == "account_status":
             event_payload = {
                 "account_id": str(getattr(payload, "account_id", "")),
@@ -566,6 +707,9 @@ class TradingSessionManager:
             self._publish_event(session_id, "account_status", event_payload)
             return
         if event_type == "stock_asset":
+            if payload is None:
+                logger.warning(f"ignored empty stock_asset callback payload: session_id={session_id}")
+                return
             asset = self._convert_asset(payload, session.account_id)
             with self._lock:
                 if session.accept_events:

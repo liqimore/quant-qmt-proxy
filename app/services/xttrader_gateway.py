@@ -34,8 +34,15 @@ ACCOUNT_TYPE_MAP = {
 
 
 class TraderCallbackBridge(XtQuantTraderCallback):
-    def __init__(self, event_handler: Callable[[str, Any], None] | None = None):
+    def __init__(
+        self,
+        event_handler: Callable[[str, Any], None] | None = None,
+        on_connected_cb: Callable[[], None] | None = None,
+        on_disconnected_cb: Callable[[], None] | None = None,
+    ):
         self._event_handler = event_handler
+        self._on_connected_cb = on_connected_cb
+        self._on_disconnected_cb = on_disconnected_cb
 
     def _emit(self, event_type: str, payload: Any) -> None:
         if self._event_handler is not None:
@@ -43,9 +50,14 @@ class TraderCallbackBridge(XtQuantTraderCallback):
 
     def on_connected(self):
         logger.info("xttrader 已连接")
+        if self._on_connected_cb is not None:
+            self._on_connected_cb()
 
     def on_disconnected(self):
         logger.warning("xttrader 连接断开")
+        if self._on_disconnected_cb is not None:
+            self._on_disconnected_cb()
+        self._emit("disconnected", None)
 
     def on_account_status(self, status):
         self._emit("account_status", status)
@@ -92,9 +104,20 @@ class XTTraderGateway:
         self.account_id = account_id
         self.account_type = normalized_account_type
         self.session = (uuid.uuid4().int % 2_000_000_000) + 1
-        self.callback = TraderCallbackBridge(event_handler=event_handler)
+        self.callback = TraderCallbackBridge(
+            event_handler=event_handler,
+            on_connected_cb=self._handle_connected,
+            on_disconnected_cb=self._handle_disconnected,
+        )
         self.trader: XtQuantTrader | None = None
         self.account: StockAccount | None = None
+        self.connected = False
+
+    def _handle_connected(self) -> None:
+        if self.trader and self.account:
+            self.connected = True
+
+    def _handle_disconnected(self) -> None:
         self.connected = False
 
     def connect(self) -> None:

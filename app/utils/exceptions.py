@@ -82,8 +82,28 @@ def handle_xtquant_exception(exc: XTQuantException) -> HTTPException:
             status_code = status.HTTP_404_NOT_FOUND
         elif exc.error_code == "ACCOUNT_PROFILE_NOT_ALLOWED":
             status_code = status.HTTP_403_FORBIDDEN
-        elif exc.error_code in {"XTTRADER_UNAVAILABLE", "TRADER_NOT_CONNECTED"}:
+        elif exc.error_code == "MAX_SESSIONS_EXCEEDED":
+            status_code = status.HTTP_429_TOO_MANY_REQUESTS
+        elif exc.error_code in {
+            "INVALID_STOCK_CODE",
+            "INVALID_ORDER_SIDE",
+            "INVALID_ORDER_VOLUME",
+            "INVALID_PRICE_TYPE",
+            "INVALID_ORDER_PRICE",
+            "INVALID_ORDER_ID",
+            "INVALID_MARKET",
+            "CANCEL_TARGET_REQUIRED",
+        }:
+            status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+        elif exc.error_code in {
+            "XTTRADER_UNAVAILABLE",
+            "TRADER_NOT_CONNECTED",
+            "ASSET_UNAVAILABLE",
+            "XTTRADER_ERROR",
+        }:
             status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        elif exc.error_code == "ORDER_SUBMIT_FAILED":
+            status_code = status.HTTP_502_BAD_GATEWAY
         else:
             status_code = status.HTTP_400_BAD_REQUEST
         return create_error_response(

@@ -3,7 +3,6 @@ from __future__ import annotations
 import queue
 import threading
 import uuid
-from collections import defaultdict
 from typing import Any, Callable, Iterator
 
 from app.utils.logger import logger
@@ -54,50 +53,81 @@ class TradingEventHub:
     def __init__(self, maxsize: int = 1024):
         self.maxsize = maxsize
         self._lock = threading.RLock()
-        self._consumers: dict[str, dict[str, queue.Queue]] = defaultdict(dict)
-        self._drop_counts: dict[str, dict[str, int]] = defaultdict(dict)
+        self._consumers: dict[str, dict[str, queue.Queue]] = {}
+        self._consumer_locks: dict[str, dict[str, threading.Lock]] = {}
+        self._drop_counts: dict[str, dict[str, int]] = {}
 
     def register(self, session_id: str) -> tuple[str, queue.Queue]:
         consumer_id = uuid.uuid4().hex
         consumer_queue: queue.Queue = queue.Queue(maxsize=self.maxsize)
+        consumer_lock = threading.Lock()
         with self._lock:
-            self._consumers[session_id][consumer_id] = consumer_queue
-            self._drop_counts[session_id][consumer_id] = 0
+            self._consumers.setdefault(session_id, {})[consumer_id] = consumer_queue
+            self._consumer_locks.setdefault(session_id, {})[consumer_id] = consumer_lock
+            self._drop_counts.setdefault(session_id, {})[consumer_id] = 0
         return consumer_id, consumer_queue
 
     def unregister(self, session_id: str, consumer_id: str) -> None:
         with self._lock:
             consumers = self._consumers.get(session_id)
+            consumer_locks = self._consumer_locks.get(session_id)
             drop_counts = self._drop_counts.get(session_id)
             if not consumers:
                 return
             consumers.pop(consumer_id, None)
+            if consumer_locks:
+                consumer_locks.pop(consumer_id, None)
             if drop_counts:
                 drop_counts.pop(consumer_id, None)
             if not consumers:
                 self._consumers.pop(session_id, None)
+                self._consumer_locks.pop(session_id, None)
                 self._drop_counts.pop(session_id, None)
 
     def publish(self, session_id: str, event: Any) -> None:
         with self._lock:
-            consumers = list(self._consumers.get(session_id, {}).items())
+            session_consumers = self._consumers.get(session_id)
+            if not session_consumers:
+                return
+            session_locks = self._consumer_locks.get(session_id, {})
+            consumers = [
+                (cid, q, session_locks.get(cid))
+                for cid, q in session_consumers.items()
+            ]
 
-        for consumer_id, consumer_queue in consumers:
+        for consumer_id, consumer_queue, consumer_lock in consumers:
+            dropped = False
+            if consumer_lock is not None:
+                with consumer_lock:
+                    dropped = self._put_drop_oldest(consumer_queue, event)
+            else:
+                dropped = self._put_drop_oldest(consumer_queue, event)
+            if dropped:
+                dropped_total = 0
+                with self._lock:
+                    session_drops = self._drop_counts.get(session_id)
+                    if session_drops is not None and consumer_id in session_drops:
+                        dropped_total = session_drops[consumer_id] + 1
+                        session_drops[consumer_id] = dropped_total
+                if dropped_total == 1 or (dropped_total > 0 and dropped_total % 100 == 0):
+                    logger.warning(
+                        f"trading event queue overflow: session_id={session_id}, consumer_id={consumer_id}, dropped_total={dropped_total}"
+                    )
+
+    @staticmethod
+    def _put_drop_oldest(consumer_queue: queue.Queue, event: Any) -> bool:
+        dropped = False
+        for _ in range(3):
             try:
                 consumer_queue.put_nowait(event)
+                return dropped
             except queue.Full:
+                dropped = True
                 try:
                     consumer_queue.get_nowait()
                 except queue.Empty:
                     pass
-                consumer_queue.put_nowait(event)
-                with self._lock:
-                    dropped_total = self._drop_counts[session_id].get(consumer_id, 0) + 1
-                    self._drop_counts[session_id][consumer_id] = dropped_total
-                if dropped_total == 1 or dropped_total % 100 == 0:
-                    logger.warning(
-                        f"trading event queue overflow: session_id={session_id}, consumer_id={consumer_id}, dropped_total={dropped_total}"
-                    )
+        return dropped
 
     def close_session_streams(self, session_id: str) -> None:
         self.publish(session_id, self.STREAM_CLOSED)

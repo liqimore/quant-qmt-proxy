@@ -70,6 +70,7 @@ class XTQuantTradingConfig(BaseModel):
     mock_password: str = "mock_password"
     enable_prod_orders: bool = False
     disconnect_timeout_seconds: float = 3.0
+    max_sessions: int = 20
     accounts: list[XTQuantTradingAccountConfig] = Field(default_factory=list)
 
 
@@ -123,7 +124,7 @@ class Settings(BaseModel):
     grpc_enabled: bool = True
     grpc_host: str = "0.0.0.0"
     grpc_port: int = 50051
-    grpc_max_workers: int = 10
+    grpc_max_workers: int = 64
     grpc_max_message_length: int = 50 * 1024 * 1024
     app_servers: str = "all"
 
@@ -296,6 +297,7 @@ def load_config(
                 "disconnect_timeout_seconds": float(
                     xtquant_trading_config.get("disconnect_timeout_seconds", 3.0)
                 ),
+                "max_sessions": int(xtquant_trading_config.get("max_sessions", 20)),
                 "accounts": xtquant_trading_config.get("accounts", []),
             },
         },
@@ -330,7 +332,7 @@ def load_config(
         "grpc_enabled": config_data.get("grpc", {}).get("enabled", True),
         "grpc_host": grpc_env_host or config_data.get("grpc", {}).get("host", "0.0.0.0"),
         "grpc_port": int(grpc_env_port or config_data.get("grpc", {}).get("port", 50051)),
-        "grpc_max_workers": config_data.get("grpc", {}).get("max_workers", 10),
+        "grpc_max_workers": config_data.get("grpc", {}).get("max_workers", 64),
         "grpc_max_message_length": config_data.get("grpc", {}).get("max_message_length", 50 * 1024 * 1024),
         "app_servers": _normalize_app_servers(os.getenv("APP_SERVERS", "all")),
     }

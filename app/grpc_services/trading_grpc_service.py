@@ -130,6 +130,7 @@ class TradingGrpcService(trading_pb2_grpc.TradingServiceServicer):
             return self._error_response(context, exc, trading_pb2.CancelStockOrderResponse)
 
     def StreamTradingEvents(self, request, context):
+        stream = None
         try:
             stream = self.trading_manager.stream_events(request.session_id, stop_checker=context.is_active)
             for event in stream:
@@ -137,6 +138,9 @@ class TradingGrpcService(trading_pb2_grpc.TradingServiceServicer):
         except TradingServiceException as exc:
             context.set_code(self._grpc_status_for_error(exc))
             context.set_details(exc.message)
+        finally:
+            if stream is not None:
+                stream.close()
 
     def _to_session_info(self, session: dict):
         return trading_pb2.SessionInfo(
@@ -281,9 +285,11 @@ class TradingGrpcService(trading_pb2_grpc.TradingServiceServicer):
             return grpc.StatusCode.NOT_FOUND
         if exc.error_code == "ACCOUNT_PROFILE_NOT_ALLOWED":
             return grpc.StatusCode.PERMISSION_DENIED
-        if exc.error_code == "XTTRADER_UNAVAILABLE":
+        if exc.error_code == "MAX_SESSIONS_EXCEEDED":
+            return grpc.StatusCode.RESOURCE_EXHAUSTED
+        if exc.error_code in {"XTTRADER_UNAVAILABLE", "ASSET_UNAVAILABLE", "XTTRADER_ERROR"}:
             return grpc.StatusCode.UNAVAILABLE
-        if exc.error_code == "TRADER_NOT_CONNECTED":
+        if exc.error_code in {"TRADER_NOT_CONNECTED", "ORDER_SUBMIT_FAILED"}:
             return grpc.StatusCode.FAILED_PRECONDITION
         return grpc.StatusCode.INVALID_ARGUMENT
 
