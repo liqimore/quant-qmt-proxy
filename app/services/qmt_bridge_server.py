@@ -10,6 +10,7 @@ Supports two interchangeable local transports behind one unified JSON protocol:
 from __future__ import annotations
 
 import abc
+from collections import deque
 from datetime import datetime
 import json
 import os
@@ -60,6 +61,11 @@ class QmtBridgeHub(abc.ABC):
         self._listener_lock = threading.RLock()
         self._trade_listeners: dict[str, tuple[str, TradeListener]] = {}
         self._quote_listeners: dict[int, QuoteListener] = {}
+        self._quote_dispatch_locks: dict[int, threading.Lock] = {}
+        self._early_quote_events: dict[int, deque[tuple[float, dict[str, Any]]]] = {}
+        self._early_quote_max_per_sub = 64
+        self._early_quote_max_subs = 64
+        self._early_quote_ttl_seconds = 5.0
         self._started = False
         self._stopped = threading.Event()
         self._last_seen_monotonic: float = 0.0
@@ -114,15 +120,55 @@ class QmtBridgeHub(abc.ABC):
 
         return unregister
 
+    def _get_quote_dispatch_lock(self, sub_id: int) -> threading.Lock:
+        with self._listener_lock:
+            lock = self._quote_dispatch_locks.get(sub_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._quote_dispatch_locks[sub_id] = lock
+            return lock
+
+    def _prune_early_quotes_locked(self, now: float) -> None:
+        ttl = self._early_quote_ttl_seconds
+        expired_keys: list[int] = []
+        for sub_id, buf in self._early_quote_events.items():
+            while buf and (now - buf[0][0]) > ttl:
+                buf.popleft()
+            if not buf:
+                expired_keys.append(sub_id)
+        for sub_id in expired_keys:
+            self._early_quote_events.pop(sub_id, None)
+            if sub_id not in self._quote_listeners:
+                self._quote_dispatch_locks.pop(sub_id, None)
+        while len(self._early_quote_events) > self._early_quote_max_subs:
+            oldest_key = next(iter(self._early_quote_events))
+            self._early_quote_events.pop(oldest_key, None)
+            if oldest_key not in self._quote_listeners:
+                self._quote_dispatch_locks.pop(oldest_key, None)
+
     def register_quote_listener(self, native_subid: int, listener: QuoteListener) -> Callable[[], None]:
         sub_id = int(native_subid)
-        with self._listener_lock:
-            self._quote_listeners[sub_id] = listener
+        dispatch_lock = self._get_quote_dispatch_lock(sub_id)
+        with dispatch_lock:
+            now = time.monotonic()
+            with self._listener_lock:
+                self._quote_listeners[sub_id] = listener
+                early_buf = self._early_quote_events.pop(sub_id, None)
+            if early_buf:
+                ttl = self._early_quote_ttl_seconds
+                for ts, payload in early_buf:
+                    if (now - ts) <= ttl:
+                        try:
+                            listener(payload)
+                        except Exception as exc:
+                            logger.warning(f"bridge quote early replay failed for sub_id={sub_id}: {exc}")
 
         def unregister() -> None:
             with self._listener_lock:
                 if self._quote_listeners.get(sub_id) is listener:
                     self._quote_listeners.pop(sub_id, None)
+                    self._early_quote_events.pop(sub_id, None)
+                    self._quote_dispatch_locks.pop(sub_id, None)
 
         return unregister
 
@@ -138,15 +184,28 @@ class QmtBridgeHub(abc.ABC):
                 key = int(sub_id)
             except (TypeError, ValueError):
                 return
-            with self._listener_lock:
-                listener = self._quote_listeners.get(key)
-            if listener is not None:
-                payload = message.get("data")
-                if isinstance(payload, dict):
-                    try:
-                        listener(payload)
-                    except Exception as exc:
-                        logger.warning(f"bridge quote listener failed for sub_id={key}: {exc}")
+            if key <= 0:
+                return
+            payload = message.get("data")
+            if not isinstance(payload, dict):
+                return
+            dispatch_lock = self._get_quote_dispatch_lock(key)
+            with dispatch_lock:
+                with self._listener_lock:
+                    listener = self._quote_listeners.get(key)
+                    if listener is None:
+                        now = time.monotonic()
+                        self._prune_early_quotes_locked(now)
+                        buf = self._early_quote_events.get(key)
+                        if buf is None:
+                            buf = deque(maxlen=self._early_quote_max_per_sub)
+                            self._early_quote_events[key] = buf
+                        buf.append((now, payload))
+                        return
+                try:
+                    listener(payload)
+                except Exception as exc:
+                    logger.warning(f"bridge quote listener failed for sub_id={key}: {exc}")
             return
 
         event_account = str(message.get("account_id") or "").strip()
@@ -163,6 +222,7 @@ class QmtBridgeHub(abc.ABC):
 
     def _notify_disconnected(self) -> None:
         with self._listener_lock:
+            self._early_quote_events.clear()
             targets = list(self._trade_listeners.values())
         for _account, listener in targets:
             try:

@@ -27,6 +27,7 @@ from app.services.contracts import (
     QuoteSubscriptionSpec,
     SubmitStockOrderCommand,
     TradingCalendarQuery,
+    WholeQuoteSubscriptionSpec,
 )
 from app.services.qmt_bridge_server import (
     FileQmtBridgeHub,
@@ -608,4 +609,147 @@ def test_socket_bridge_replaces_old_worker_on_reload_and_rejects_stale_peer():
         mod2.stop()
         ctx1.close()
         ctx2.close()
+        hub.shutdown()
+
+
+def test_embedded_duplicate_order_remark_gets_distinct_ids_and_cancels_independently():
+    hub = SocketQmtBridgeHub(host="127.0.0.1", port=0, request_timeout_seconds=5.0)
+    hub.start()
+    qmt_mod = _load_qmt_bridge_module()
+    fake_ctx = _FakeQmtContextInfo()
+    try:
+        settings = _make_dev_bridge_settings(XTQuantBackend.EMBEDDED_SOCKET, port=hub.bound_port)
+        trader_mgr = TradingSessionManager(settings, TradingEventHub(), bridge_hub=hub)
+        qmt_mod.init(
+            fake_ctx,
+            fake_ctx.make_globals(qmt_mod),
+            {"transport": "socket", "host": "127.0.0.1", "port": hub.bound_port, "account_id": "sim_account_001", "poll_ms": 10},
+        )
+        assert _wait_until(hub.is_connected, timeout=3.0)
+
+        sess = trader_mgr.open_session(OpenSessionCommand(account_id="sim_account_001", account_type="STOCK"))
+        sid = sess["session_id"]
+
+        order1 = trader_mgr.submit_stock_order(
+            SubmitStockOrderCommand(
+                session_id=sid,
+                stock_code="000001.SZ",
+                side=23,
+                price_type=11,
+                volume=100,
+                price=10.2,
+                strategy_name="grid_strat",
+                order_remark="shared_remark",
+            )
+        )
+        order2 = trader_mgr.submit_stock_order(
+            SubmitStockOrderCommand(
+                session_id=sid,
+                stock_code="000001.SZ",
+                side=23,
+                price_type=11,
+                volume=200,
+                price=10.1,
+                strategy_name="grid_strat",
+                order_remark="shared_remark",
+            )
+        )
+
+        # Distinct internal correlation IDs and local order IDs, while preserving caller remark
+        assert len(fake_ctx.passed_orders) == 2
+        assert fake_ctx.passed_orders[0]["user_order_id"] != fake_ctx.passed_orders[1]["user_order_id"]
+        assert order1["order_id"] != order2["order_id"]
+        assert order1["order_sysid"] == "SYS1001"
+        assert order2["order_sysid"] == "SYS1002"
+        assert order1["order_remark"] == "shared_remark"
+        assert order2["order_remark"] == "shared_remark"
+
+        # Cancelling order1 must target SYS1001 only, leaving order2 (SYS1002) active
+        assert trader_mgr.cancel_stock_order(CancelStockOrderCommand(session_id=sid, order_id=order1["order_id"])) is True
+        assert fake_ctx.cancelled_sysids == ["SYS1001"]
+
+        cancelable = trader_mgr.get_stock_orders(sid, cancelable_only=True)
+        assert len(cancelable) == 1
+        assert cancelable[0]["order_id"] == order2["order_id"]
+        assert cancelable[0]["order_sysid"] == "SYS1002"
+        assert cancelable[0]["order_remark"] == "shared_remark"
+
+        all_orders = trader_mgr.get_stock_orders(sid, cancelable_only=False)
+        assert len(all_orders) == 2
+        assert {o["order_id"] for o in all_orders} == {order1["order_id"], order2["order_id"]}
+        assert all(o["order_remark"] == "shared_remark" for o in all_orders)
+
+        trader_mgr.shutdown()
+    finally:
+        qmt_mod.stop()
+        fake_ctx.close()
+        hub.shutdown()
+
+
+def test_embedded_early_quote_events_buffered_for_quote_and_whole_quote():
+    hub = SocketQmtBridgeHub(host="127.0.0.1", port=0, request_timeout_seconds=5.0)
+    hub.start()
+    qmt_mod = _load_qmt_bridge_module()
+
+    class _EarlyPushQmtContextInfo(_FakeQmtContextInfo):
+        def subscribe_quote(self, stock_code, period="tick", dividend_type="none", result_type="dict", callback=None):
+            # Simulate QMT firing an initial callback synchronously BEFORE subscribe_quote returns sub_id
+            if callback is not None:
+                callback({stock_code: {"time": 1798010850001, "lastPrice": 10.51}})
+            sid = super().subscribe_quote(stock_code, period=period, dividend_type=dividend_type, result_type=result_type, callback=callback)
+            return sid
+
+        def subscribe_whole_quote(self, code_list, callback=None):
+            if callback is not None:
+                callback({"000001.SZ": {"time": 1798010850002, "lastPrice": 10.52}})
+            return super().subscribe_whole_quote(code_list, callback=callback)
+
+    fake_ctx = _EarlyPushQmtContextInfo()
+    try:
+        settings = _make_dev_bridge_settings(XTQuantBackend.EMBEDDED_SOCKET, port=hub.bound_port)
+        settings.xtquant.data.whole_quote_enabled = True
+        data_gw = XtDataGateway(settings, bridge_hub=hub)
+        sub_hub = XtDataSubscriptionHub(settings, data_gw, bridge_hub=hub)
+        qmt_mod.init(
+            fake_ctx,
+            fake_ctx.make_globals(qmt_mod),
+            {"transport": "socket", "host": "127.0.0.1", "port": hub.bound_port, "account_id": "sim_account_001", "poll_ms": 10},
+        )
+        assert _wait_until(hub.is_connected, timeout=3.0)
+
+        # 1. Direct hub-level test: quote arrives before listener is registered -> replayed in FIFO order
+        hub._dispatch_event({"event_type": "quote", "sub_id": 9991, "data": {"000001.SZ": {"lastPrice": 10.1}}})
+        hub._dispatch_event({"event_type": "quote", "sub_id": 9991, "data": {"000001.SZ": {"lastPrice": 10.2}}})
+        replayed: list[float] = []
+        unreg = hub.register_quote_listener(9991, lambda p: replayed.append(p["000001.SZ"]["lastPrice"]))
+        hub._dispatch_event({"event_type": "quote", "sub_id": 9991, "data": {"000001.SZ": {"lastPrice": 10.3}}})
+        unreg()
+        assert replayed == [10.1, 10.2, 10.3]
+
+        # 2. End-to-end ephemeral quote stream must not lose initial sync quote pushed before register
+        got_quote: list[dict[str, Any]] = []
+        for item in sub_hub.stream_ephemeral_quote(
+            QuoteSubscriptionSpec(symbols=["000001.SZ"], period="tick"),
+            stop_checker=lambda: len(got_quote) < 1,
+        ):
+            got_quote.append(item)
+            break
+        assert len(got_quote) == 1
+        assert got_quote[0]["data"]["last_price"] == pytest.approx(10.51)
+
+        # 3. End-to-end ephemeral whole-quote stream must not lose initial sync quote pushed before register
+        got_whole: list[dict[str, Any]] = []
+        for item in sub_hub.stream_ephemeral_whole_quote(
+            WholeQuoteSubscriptionSpec(markets=["SH", "SZ"]),
+            stop_checker=lambda: len(got_whole) < 1,
+        ):
+            got_whole.append(item)
+            break
+        assert len(got_whole) == 1
+        assert got_whole[0]["data"]["last_price"] == pytest.approx(10.52)
+
+        sub_hub.shutdown()
+    finally:
+        qmt_mod.stop()
+        fake_ctx.close()
         hub.shutdown()

@@ -505,15 +505,20 @@ class QmtEmbeddedBridge(object):
             stock_code = str(params["stock_code"]).strip().upper()
             period = str(params.get("period") or "tick")
             dividend_type = str(params.get("dividend_type") or "none")
-            holder = {"sub_id": -1}
+            holder = {"sub_id": -1, "early": []}
 
             def _on_quote(datas):
+                ser = _safe_serialize(datas)
+                if holder["sub_id"] <= 0:
+                    if len(holder["early"]) < 64:
+                        holder["early"].append((ser, time.time()))
+                    return
                 self._enqueue_out(
                     {
                         "type": "event",
                         "event_type": "quote",
                         "sub_id": holder["sub_id"],
-                        "data": _safe_serialize(datas),
+                        "data": ser,
                         "ts": time.time(),
                     }
                 )
@@ -528,19 +533,35 @@ class QmtEmbeddedBridge(object):
             holder["sub_id"] = int(sub_id) if sub_id is not None else -1
             if holder["sub_id"] > 0:
                 self._active_sub_ids.add(holder["sub_id"])
+                for ser, ts in holder["early"]:
+                    self._enqueue_out(
+                        {
+                            "type": "event",
+                            "event_type": "quote",
+                            "sub_id": holder["sub_id"],
+                            "data": ser,
+                            "ts": ts,
+                        }
+                    )
+            holder["early"] = []
             return {"sub_id": holder["sub_id"]}
 
         if op == "subscribe_whole_quote":
             code_list = list(params.get("code_list") or ["SH", "SZ"])
-            holder = {"sub_id": -1}
+            holder = {"sub_id": -1, "early": []}
 
             def _on_whole(datas):
+                ser = _safe_serialize(datas)
+                if holder["sub_id"] <= 0:
+                    if len(holder["early"]) < 64:
+                        holder["early"].append((ser, time.time()))
+                    return
                 self._enqueue_out(
                     {
                         "type": "event",
                         "event_type": "quote",
                         "sub_id": holder["sub_id"],
-                        "data": _safe_serialize(datas),
+                        "data": ser,
                         "ts": time.time(),
                     }
                 )
@@ -549,6 +570,17 @@ class QmtEmbeddedBridge(object):
             holder["sub_id"] = int(sub_id) if sub_id is not None else -1
             if holder["sub_id"] > 0:
                 self._active_sub_ids.add(holder["sub_id"])
+                for ser, ts in holder["early"]:
+                    self._enqueue_out(
+                        {
+                            "type": "event",
+                            "event_type": "quote",
+                            "sub_id": holder["sub_id"],
+                            "data": ser,
+                            "ts": ts,
+                        }
+                    )
+            holder["early"] = []
             return {"sub_id": holder["sub_id"]}
 
         if op == "unsubscribe_quote":

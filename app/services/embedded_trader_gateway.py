@@ -125,8 +125,18 @@ def _to_position_obj(raw: dict[str, Any], account_id: str) -> SimpleNamespace:
     )
 
 
-def _to_trade_obj(raw: dict[str, Any], account_id: str, order_id: int | str = "") -> SimpleNamespace:
+def _to_trade_obj(
+    raw: dict[str, Any],
+    account_id: str,
+    order_id: int | str = "",
+    order_remark: str | None = None,
+) -> SimpleNamespace:
     sysid = str(raw.get("m_strOrderSysID") or raw.get("order_sysid") or "")
+    resolved_remark = (
+        order_remark
+        if order_remark is not None
+        else str(raw.get("m_strRemark") or raw.get("order_remark") or "")
+    )
     return SimpleNamespace(
         account_id=str(raw.get("m_strAccountID") or raw.get("account_id") or account_id),
         stock_code=_compose_stock_code(raw),
@@ -143,7 +153,7 @@ def _to_trade_obj(raw: dict[str, Any], account_id: str, order_id: int | str = ""
         order_id=str(order_id or raw.get("m_nOrderID") or sysid),
         order_sysid=sysid,
         strategy_name=str(raw.get("m_strOptName") or raw.get("strategy_name") or ""),
-        order_remark=str(raw.get("m_strRemark") or raw.get("order_remark") or ""),
+        order_remark=resolved_remark,
         direction=str(raw.get("m_nDirection", raw.get("direction", ""))),
         offset_flag=str(raw.get("m_nOffsetFlag", raw.get("offset_flag", ""))),
         commission=_safe_float(raw.get("m_dComssion", raw.get("m_dCommission", raw.get("commission", 0.0)))),
@@ -185,9 +195,11 @@ class EmbeddedTraderGateway:
 
         self._map_lock = threading.RLock()
         self._next_local_order_id = 100_000
+        self._allocated_local_ids: set[int] = set()
         self._local_to_sysid: dict[int, str] = {}
         self._sysid_to_local: dict[str, int] = {}
-        self._remark_to_local: dict[str, int] = {}
+        self._cid_to_local: dict[str, int] = {}
+        self._cid_to_user_remark: dict[str, str] = {}
         self._pending_acks: dict[str, _OrderAckWaiter] = {}
 
     @property
@@ -232,37 +244,49 @@ class EmbeddedTraderGateway:
         if not self.connected:
             raise RuntimeError("xttrader 尚未连接 (QMT embedded bridge disconnected)")
 
-    def _allocate_local_order_id(self, order_sysid: str, raw_order_id: Any = None, remark: str = "") -> int:
+    def _resolve_display_remark(self, raw_remark: str) -> str:
+        if not raw_remark:
+            return ""
+        with self._map_lock:
+            if raw_remark in self._cid_to_user_remark:
+                return self._cid_to_user_remark[raw_remark]
+        return raw_remark
+
+    def _allocate_local_order_id(self, order_sysid: str, raw_order_id: Any = None, raw_remark: str = "") -> int:
         with self._map_lock:
             if order_sysid and order_sysid in self._sysid_to_local:
                 return self._sysid_to_local[order_sysid]
-            if remark and remark in self._remark_to_local:
-                existing = self._remark_to_local[remark]
-                if order_sysid:
-                    self._local_to_sysid[existing] = order_sysid
-                    self._sysid_to_local[order_sysid] = existing
-                return existing
+            is_tracked_cid = bool(raw_remark and raw_remark in self._cid_to_user_remark)
+            if is_tracked_cid and raw_remark in self._cid_to_local:
+                existing = self._cid_to_local[raw_remark]
+                bound_sysid = self._local_to_sysid.get(existing, "")
+                if not order_sysid or bound_sysid in ("", order_sysid):
+                    if order_sysid and not bound_sysid:
+                        self._local_to_sysid[existing] = order_sysid
+                        self._sysid_to_local[order_sysid] = existing
+                    return existing
             parsed_native = _safe_int(raw_order_id, 0)
-            if parsed_native > 0 and parsed_native not in self._local_to_sysid:
+            if parsed_native > 0 and parsed_native not in self._allocated_local_ids:
                 local_id = parsed_native
-            elif order_sysid.isdigit() and int(order_sysid) > 0 and int(order_sysid) not in self._local_to_sysid:
+            elif order_sysid.isdigit() and int(order_sysid) > 0 and int(order_sysid) not in self._allocated_local_ids:
                 local_id = int(order_sysid)
             else:
                 self._next_local_order_id += 1
-                while self._next_local_order_id in self._local_to_sysid:
+                while self._next_local_order_id in self._allocated_local_ids:
                     self._next_local_order_id += 1
                 local_id = self._next_local_order_id
+            self._allocated_local_ids.add(local_id)
             if order_sysid:
                 self._local_to_sysid[local_id] = order_sysid
                 self._sysid_to_local[order_sysid] = local_id
-            if remark:
-                self._remark_to_local[remark] = local_id
+            if is_tracked_cid and raw_remark not in self._cid_to_local:
+                self._cid_to_local[raw_remark] = local_id
             return local_id
 
     def _to_order_obj(self, raw: dict[str, Any]) -> SimpleNamespace:
         sysid = str(raw.get("m_strOrderSysID") or raw.get("order_sysid") or "")
-        remark = str(raw.get("m_strRemark") or raw.get("order_remark") or "")
-        local_id = self._allocate_local_order_id(sysid, raw.get("m_nOrderID", raw.get("order_id")), remark)
+        raw_remark = str(raw.get("m_strRemark") or raw.get("order_remark") or "")
+        local_id = self._allocate_local_order_id(sysid, raw.get("m_nOrderID", raw.get("order_id")), raw_remark)
         return SimpleNamespace(
             account_id=str(raw.get("m_strAccountID") or raw.get("account_id") or self.account_id),
             stock_code=_compose_stock_code(raw),
@@ -282,7 +306,7 @@ class EmbeddedTraderGateway:
             order_status=_safe_int(raw.get("m_nOrderStatus", raw.get("order_status", 0))),
             status_msg=str(raw.get("m_strCancelInfo") or raw.get("m_strOrderStatusMsg") or raw.get("status_msg") or ""),
             strategy_name=str(raw.get("m_strOptName") or raw.get("strategy_name") or ""),
-            order_remark=remark,
+            order_remark=self._resolve_display_remark(raw_remark),
             direction=str(raw.get("m_nDirection", raw.get("direction", ""))),
             offset_flag=str(raw.get("m_nOffsetFlag", raw.get("offset_flag", ""))),
             secu_account=str(raw.get("m_strAccountID") or raw.get("secu_account") or self.account_id),
@@ -314,11 +338,11 @@ class EmbeddedTraderGateway:
             return
 
         if event_type == "stock_order":
+            raw_remark = str(raw.get("m_strRemark") or raw.get("order_remark") or "")
             obj = self._to_order_obj(raw)
-            remark = obj.order_remark
-            if remark:
+            if raw_remark:
                 with self._map_lock:
-                    waiter = self._pending_acks.get(remark)
+                    waiter = self._pending_acks.get(raw_remark)
                 if waiter is not None:
                     waiter.order_id = int(obj.order_id)
                     waiter.order_sysid = obj.order_sysid
@@ -329,19 +353,28 @@ class EmbeddedTraderGateway:
 
         if event_type == "stock_trade":
             sysid = str(raw.get("m_strOrderSysID") or raw.get("order_sysid") or "")
-            remark = str(raw.get("m_strRemark") or raw.get("order_remark") or "")
-            mapped_order_id = self._allocate_local_order_id(sysid, raw.get("m_nOrderID"), remark) if (sysid or remark) else ""
-            obj = _to_trade_obj(raw, self.account_id, order_id=mapped_order_id)
+            raw_remark = str(raw.get("m_strRemark") or raw.get("order_remark") or "")
+            mapped_order_id = (
+                self._allocate_local_order_id(sysid, raw.get("m_nOrderID"), raw_remark)
+                if (sysid or raw_remark)
+                else ""
+            )
+            obj = _to_trade_obj(
+                raw,
+                self.account_id,
+                order_id=mapped_order_id,
+                order_remark=self._resolve_display_remark(raw_remark),
+            )
             if self._event_handler is not None:
                 self._event_handler("stock_trade", obj)
             return
 
         if event_type == "order_error":
             err_msg = str(raw.get("error_msg") or raw.get("err") or "QMT order error")
-            remark = str(raw.get("order_remark") or raw.get("userOrderId") or "")
-            if remark:
+            raw_remark = str(raw.get("order_remark") or raw.get("userOrderId") or "")
+            if raw_remark:
                 with self._map_lock:
-                    waiter = self._pending_acks.get(remark)
+                    waiter = self._pending_acks.get(raw_remark)
                 if waiter is not None:
                     waiter.error_msg = err_msg
                     waiter.event.set()
@@ -351,7 +384,7 @@ class EmbeddedTraderGateway:
                 error_id=_safe_int(raw.get("error_id"), -1),
                 error_msg=err_msg,
                 strategy_name=str(raw.get("strategy_name") or ""),
-                order_remark=remark,
+                order_remark=self._resolve_display_remark(raw_remark),
             )
             if self._event_handler is not None:
                 self._event_handler("order_error", obj)
@@ -389,10 +422,19 @@ class EmbeddedTraderGateway:
         order_remark: str = "",
     ) -> int:
         self.ensure_connected()
-        correlation_id = (order_remark or "").strip() or f"qmtb_{uuid.uuid4().hex[:12]}"
+        # Always generate a unique per-submission correlation ID independent of the caller's
+        # order_remark so repeated/concurrent submissions with the same remark never collide.
+        user_remark = (order_remark or "").strip()
+        correlation_id = f"qmtb_{uuid.uuid4().hex[:12]}"
         waiter = _OrderAckWaiter()
         with self._map_lock:
             self._pending_acks[correlation_id] = waiter
+            self._cid_to_user_remark[correlation_id] = user_remark
+            if len(self._cid_to_user_remark) > 10_000:
+                oldest_cid = next(iter(self._cid_to_user_remark))
+                if oldest_cid != correlation_id:
+                    self._cid_to_user_remark.pop(oldest_cid, None)
+                    self._cid_to_local.pop(oldest_cid, None)
 
         try:
             self._hub.request(
@@ -422,10 +464,11 @@ class EmbeddedTraderGateway:
 
         # Fallback: query ORDER list once to catch callbacks missed or delayed
         try:
-            orders = self.query_stock_orders(cancelable_only=False)
-            for item in orders:
-                if item.order_remark == correlation_id:
-                    return int(item.order_id)
+            self.query_stock_orders(cancelable_only=False)
+            with self._map_lock:
+                matched_local_id = self._cid_to_local.get(correlation_id)
+            if matched_local_id and matched_local_id > 0:
+                return int(matched_local_id)
         except Exception as exc:
             logger.warning(f"fallback ORDER query after passorder timeout failed: {exc}")
 
@@ -520,7 +563,18 @@ class EmbeddedTraderGateway:
         trades = []
         for raw in items:
             sysid = str(raw.get("m_strOrderSysID") or raw.get("order_sysid") or "")
-            remark = str(raw.get("m_strRemark") or raw.get("order_remark") or "")
-            local_id = self._allocate_local_order_id(sysid, raw.get("m_nOrderID"), remark) if (sysid or remark) else ""
-            trades.append(_to_trade_obj(raw, self.account_id, order_id=local_id))
+            raw_remark = str(raw.get("m_strRemark") or raw.get("order_remark") or "")
+            local_id = (
+                self._allocate_local_order_id(sysid, raw.get("m_nOrderID"), raw_remark)
+                if (sysid or raw_remark)
+                else ""
+            )
+            trades.append(
+                _to_trade_obj(
+                    raw,
+                    self.account_id,
+                    order_id=local_id,
+                    order_remark=self._resolve_display_remark(raw_remark),
+                )
+            )
         return trades
