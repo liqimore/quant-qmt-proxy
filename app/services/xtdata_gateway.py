@@ -173,10 +173,7 @@ class XtDataGateway:
         return self.settings.xtquant.mode == XTQuantMode.MOCK
 
     def _use_bridge(self) -> bool:
-        return (
-            not self._is_mock_mode()
-            and self.settings.xtquant.backend in {XTQuantBackend.EMBEDDED_SOCKET, XTQuantBackend.EMBEDDED_FILE}
-        )
+        return not self._is_mock_mode() and self.settings.xtquant.backend.is_embedded
 
     def _bridge_request(self, op: str, params: dict[str, Any] | None = None) -> Any:
         if self._bridge_hub is None:

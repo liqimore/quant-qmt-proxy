@@ -1,12 +1,15 @@
 xtquant:
   # 后端模式:
   # - "xtquant"（默认）：原生 MiniQMT / xtquant RPC 直连
+  # - "embedded_pipe"：无 MiniQMT 权限时，使用完整版 QMT 纯标准库 Windows Named Pipe（推荐）
   # - "embedded_socket"：无 MiniQMT 权限时，使用完整版 QMT 内置桥接回环 TCP
   # - "embedded_file"：无 MiniQMT 权限且禁网时，使用完整版 QMT 本机原子文件队列
   backend: "xtquant"
 
-  # 仅 backend 为 "embedded_socket" 或 "embedded_file" 时生效
+  # 仅 backend 为 "embedded_pipe" / "embedded_socket" / "embedded_file" 时生效
   bridge:
+    pipe_name: "\\\\.\\pipe\\quant_qmt_proxy"
+    quote_pipe_enabled: true
     host: "127.0.0.1"
     port: 18600
     auth_token: ""
