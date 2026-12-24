@@ -2,32 +2,359 @@
 """Thin, strategy-free relay running inside QMT normal-mode embedded Python (3.6.8+).
 
 STRICT STDLIB ONLY (NO importlib, NO inspect, NO third-party packages).
-Supports two interchangeable transports:
-  - ``socket`` (default): reverse-connects over loopback TCP (127.0.0.1:18600) to
+Supports three interchangeable local transports:
+  - ``pipe`` (recommended on Windows): pure-stdlib ``ctypes``/``kernel32`` Windows
+    Named Pipe with 8-byte length-prefixed framing and dedicated unidirectional
+    handles (``qmt_rx``, ``qmt_tx``, ``qmt_quote``) so real-time quote pushes
+    never block order/cancel responses or trade callbacks. Zero file I/O, zero
+    TCP ports, zero pywin32 dependency.
+  - ``socket``: reverse-connects over loopback TCP (127.0.0.1:18600) to
     ``quant-qmt-proxy`` with auto-reconnect and NDJSON framing.
   - ``file``: exchanges atomic JSON request/response files and JSONL event logs
-    under ``io_dir`` (for environments without network access where file I/O is permitted).
+    under ``io_dir`` (for environments where local file I/O is permitted).
 
 All QMT API calls (``ContextInfo.*``, ``get_trade_detail_data``, ``passorder``, ``cancel``)
 are strictly executed on QMT's main callback thread via ``ContextInfo.schedule_run`` (20ms,
-``repeat_times=-1``) with ``ContextInfo.run_time`` (500ms) fallback, preserving the
-required ``ContextInfo`` frame variable on the call stack.
+``repeat_times=-1``) with ``ContextInfo.run_time`` (500ms) and ``handlebar`` fallbacks,
+preserving the required ``ContextInfo`` frame variable on the call stack.
 """
 
+from collections import deque
+import ctypes
 import datetime as dt
 import json
 import os
 import queue
+import struct
 import sys
 import threading
 import time
 import traceback
+import uuid
+
+# Avoid writing __pycache__/*.pyc inside restricted QMT environments.
+sys.dont_write_bytecode = True
 
 # Ensure newly downloaded bin.x64\DLLs and bin.x64\Lib are visible without QMT restart.
 try:
     sys.path_importer_cache.clear()
 except Exception:
     pass
+
+
+DEFAULT_PIPE_NAME = r"\\.\pipe\quant_qmt_proxy"
+PIPE_BUFFER_SIZE = 65536
+PIPE_DEFAULT_MAX_FRAME_BYTES = 128 * 1024 * 1024
+
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_OPEN_EXISTING = 3
+_ERROR_BROKEN_PIPE = 109
+_ERROR_PIPE_BUSY = 231
+_ERROR_NO_DATA = 232
+_ERROR_PIPE_NOT_CONNECTED = 233
+_ERROR_OPERATION_ABORTED = 995
+
+_WORKER_THREAD_NAMES = (
+    "QmtBridgeSocketWorker",
+    "QmtBridgePipeControlWorker",
+    "QmtBridgePipeTxWorker",
+    "QmtBridgePipeQuoteWorker",
+)
+
+
+def _normalize_pipe_name(pipe_name=None):
+    raw = str(pipe_name or DEFAULT_PIPE_NAME).strip()
+    if not raw:
+        return DEFAULT_PIPE_NAME
+    if raw.lower().startswith("\\\\.\\pipe\\"):
+        return raw
+    return r"\\.\pipe\%s" % raw.strip("\\/")
+
+
+class _WinPipeKernel32(object):
+    def __init__(self):
+        if os.name != "nt":
+            raise OSError("Windows Named Pipe transport requires Windows")
+        from ctypes import wintypes
+
+        self.dll = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        self.dll.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        self.dll.CreateFileW.restype = wintypes.HANDLE
+
+        self.dll.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+        self.dll.WaitNamedPipeW.restype = wintypes.BOOL
+
+        self.dll.ReadFile.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPVOID,
+        ]
+        self.dll.ReadFile.restype = wintypes.BOOL
+
+        self.dll.WriteFile.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPCVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPVOID,
+        ]
+        self.dll.WriteFile.restype = wintypes.BOOL
+
+        self.dll.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.dll.CloseHandle.restype = wintypes.BOOL
+
+        self.cancel_io_ex = getattr(self.dll, "CancelIoEx", None)
+        if self.cancel_io_ex is not None:
+            self.cancel_io_ex.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+            self.cancel_io_ex.restype = wintypes.BOOL
+
+    def last_error(self):
+        return int(ctypes.get_last_error())
+
+    def invalid_handle(self, handle):
+        return handle in (None, 0, self.INVALID_HANDLE_VALUE)
+
+
+_PIPE_K32 = None
+_PIPE_K32_LOCK = threading.Lock()
+
+
+def _get_pipe_kernel32():
+    global _PIPE_K32
+    with _PIPE_K32_LOCK:
+        if _PIPE_K32 is None:
+            _PIPE_K32 = _WinPipeKernel32()
+        return _PIPE_K32
+
+
+class _WinNamedPipeClientConn(object):
+    def __init__(self, handle, pipe_name, max_frame_bytes=PIPE_DEFAULT_MAX_FRAME_BYTES):
+        self.handle = handle
+        self.pipe_name = pipe_name
+        self.max_frame_bytes = max(1024, int(max_frame_bytes))
+        self._write_lock = threading.RLock()
+        self._close_lock = threading.Lock()
+        self.closed = False
+
+    def read_frame(self):
+        header = self._read_exact(8)
+        if header is None:
+            return None
+        size = struct.unpack("!Q", header)[0]
+        if size > self.max_frame_bytes:
+            raise ValueError("named pipe frame too large: %s > %s" % (size, self.max_frame_bytes))
+        if size == 0:
+            return ""
+        data = self._read_exact(size)
+        if data is None:
+            return None
+        return data.decode("utf-8", errors="replace")
+
+    def write_frame(self, payload):
+        if isinstance(payload, str):
+            data = payload.encode("utf-8")
+        else:
+            data = bytes(payload)
+        if len(data) > self.max_frame_bytes:
+            raise ValueError("named pipe outbound frame too large: %s > %s" % (len(data), self.max_frame_bytes))
+        frame = struct.pack("!Q", len(data)) + data
+        self._write_all(frame)
+
+    def close(self):
+        with self._close_lock:
+            if self.closed:
+                return
+            self.closed = True
+            handle = self.handle
+        k32 = _get_pipe_kernel32()
+        try:
+            if k32.cancel_io_ex is not None:
+                try:
+                    k32.cancel_io_ex(handle, None)
+                except Exception:
+                    pass
+        finally:
+            try:
+                k32.dll.CloseHandle(handle)
+            except Exception:
+                pass
+
+    def _read_exact(self, size):
+        from ctypes import wintypes
+
+        chunks = []
+        remaining = int(size)
+        k32 = _get_pipe_kernel32()
+        while remaining > 0:
+            if self.closed:
+                return None
+            chunk_size = min(remaining, PIPE_BUFFER_SIZE)
+            buf = ctypes.create_string_buffer(chunk_size)
+            read = wintypes.DWORD(0)
+            ok = k32.dll.ReadFile(self.handle, buf, chunk_size, ctypes.byref(read), None)
+            if not ok:
+                err = k32.last_error()
+                if err in (
+                    _ERROR_BROKEN_PIPE,
+                    _ERROR_NO_DATA,
+                    _ERROR_PIPE_NOT_CONNECTED,
+                    _ERROR_OPERATION_ABORTED,
+                ):
+                    return None
+                raise OSError(err, "ReadFile failed with winerror=%s" % err)
+            if read.value == 0:
+                return None
+            chunks.append(buf.raw[: read.value])
+            remaining -= read.value
+        return b"".join(chunks)
+
+    def _write_all(self, data):
+        from ctypes import wintypes
+
+        offset = 0
+        total = len(data)
+        k32 = _get_pipe_kernel32()
+        with self._write_lock:
+            while offset < total:
+                if self.closed:
+                    raise OSError(_ERROR_PIPE_NOT_CONNECTED, "named pipe is closed")
+                chunk = data[offset : offset + PIPE_BUFFER_SIZE]
+                buf = ctypes.create_string_buffer(chunk)
+                written = wintypes.DWORD(0)
+                ok = k32.dll.WriteFile(self.handle, buf, len(chunk), ctypes.byref(written), None)
+                if not ok:
+                    err = k32.last_error()
+                    raise OSError(err, "WriteFile failed with winerror=%s" % err)
+                if written.value <= 0:
+                    raise OSError("WriteFile wrote zero bytes")
+                offset += written.value
+
+
+def _connect_win_pipe(pipe_name, timeout_ms=3000, stop_event=None, max_frame_bytes=PIPE_DEFAULT_MAX_FRAME_BYTES):
+    normalized = _normalize_pipe_name(pipe_name)
+    k32 = _get_pipe_kernel32()
+    deadline = time.monotonic() + max(float(timeout_ms), 1.0) / 1000.0
+    last_error = 0
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("named pipe connect cancelled")
+        handle = k32.dll.CreateFileW(
+            normalized,
+            _GENERIC_READ | _GENERIC_WRITE,
+            0,
+            None,
+            _OPEN_EXISTING,
+            0,
+            None,
+        )
+        if not k32.invalid_handle(handle):
+            conn = _WinNamedPipeClientConn(handle, normalized, max_frame_bytes=max_frame_bytes)
+            if stop_event is not None and stop_event.is_set():
+                conn.close()
+                raise RuntimeError("named pipe connect cancelled")
+            return conn
+        last_error = k32.last_error()
+        if last_error == _ERROR_PIPE_BUSY:
+            wait_ms = min(50 if stop_event is not None else 250, max(1, int((deadline - time.monotonic()) * 1000)))
+            k32.dll.WaitNamedPipeW(normalized, wait_ms)
+        elif stop_event is not None:
+            stop_event.wait(0.05)
+        else:
+            time.sleep(0.05)
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("named pipe connect cancelled")
+        if time.monotonic() >= deadline:
+            raise OSError(last_error, "connect named pipe timeout pipe=%s winerror=%s" % (normalized, last_error))
+
+
+class _BoundedFrameQueue(object):
+    """Thread-safe FIFO queue enforcing both frame count and byte size budgets."""
+
+    def __init__(self, max_frames=4096, max_bytes=64 * 1024 * 1024):
+        self.max_frames = max(1, int(max_frames))
+        self.max_bytes = max(4096, int(max_bytes))
+        self._cond = threading.Condition()
+        self._items = deque()
+        self._total_bytes = 0
+        self.dropped_frames = 0
+        self.peak_frames = 0
+        self.peak_bytes = 0
+
+    def put_nowait(self, item, size_bytes=None):
+        if size_bytes is None:
+            if isinstance(item, (str, bytes, bytearray)):
+                size_bytes = len(item)
+            else:
+                size_bytes = 256
+        size_bytes = max(1, int(size_bytes))
+        with self._cond:
+            while self._items and (
+                len(self._items) >= self.max_frames
+                or (self._total_bytes + size_bytes) > self.max_bytes
+            ):
+                _old_item, old_size = self._items.popleft()
+                self._total_bytes = max(0, self._total_bytes - old_size)
+                self.dropped_frames += 1
+            self._items.append((item, size_bytes))
+            self._total_bytes += size_bytes
+            if len(self._items) > self.peak_frames:
+                self.peak_frames = len(self._items)
+            if self._total_bytes > self.peak_bytes:
+                self.peak_bytes = self._total_bytes
+            self._cond.notify()
+
+    def get(self, timeout=0.1):
+        with self._cond:
+            if not self._items:
+                self._cond.wait(timeout=timeout)
+            if not self._items:
+                return None
+            item, size_bytes = self._items.popleft()
+            self._total_bytes = max(0, self._total_bytes - size_bytes)
+            return item
+
+    def get_nowait(self):
+        with self._cond:
+            if not self._items:
+                return None
+            item, size_bytes = self._items.popleft()
+            self._total_bytes = max(0, self._total_bytes - size_bytes)
+            return item
+
+    def wake_all(self):
+        with self._cond:
+            self._cond.notify_all()
+
+    def clear(self):
+        with self._cond:
+            self._items.clear()
+            self._total_bytes = 0
+            self._cond.notify_all()
+
+    def stats(self):
+        with self._cond:
+            return {
+                "queued_frames": len(self._items),
+                "queued_bytes": self._total_bytes,
+                "max_frames": self.max_frames,
+                "max_bytes": self.max_bytes,
+                "dropped_frames": self.dropped_frames,
+                "peak_frames": self.peak_frames,
+                "peak_bytes": self.peak_bytes,
+            }
 
 
 def _safe_serialize(obj, depth=0):
@@ -134,24 +461,47 @@ class QmtEmbeddedBridge(object):
         self._ctx = None
         self._g = {}
 
-        self.transport = "socket"
+        self.transport = "pipe"
         self.host = "127.0.0.1"
         self.port = 18600
         self.auth_token = ""
+        self.pipe_name = DEFAULT_PIPE_NAME
+        self.quote_pipe_enabled = True
+        self.pipe_connect_timeout_ms = 3000
+        self.max_frame_bytes = PIPE_DEFAULT_MAX_FRAME_BYTES
+        self.send_max_frames = 4096
+        self.send_max_bytes = 64 * 1024 * 1024
         self.account_id = ""
         self.account_type = "STOCK"
         self.io_dir = r"C:\qmt_bridge_io"
         self.poll_ms = 20
+        self._pipe_connector = None
 
         self._req_q = queue.Queue(maxsize=512)
         self._out_q = queue.Queue(maxsize=2048)
+        self._pipe_control_out = _BoundedFrameQueue(max_frames=self.send_max_frames, max_bytes=self.send_max_bytes)
+        self._pipe_quote_out = _BoundedFrameQueue(max_frames=self.send_max_frames, max_bytes=self.send_max_bytes)
+
         self._sock_thread = None
         self._active_sock = None
+        self._pipe_ctrl_thread = None
+        self._pipe_quote_thread = None
+        self._pipe_conn_lock = threading.RLock()
+        self._pipe_rx_conn = None
+        self._pipe_tx_conn = None
+        self._pipe_quote_conn = None
+        self._pipe_generation = 0
+        self._pipe_active_instance_id = ""
+        self._pipe_base_instance_id = ""
+
         self._started_at = 0.0
+        self._last_drain_ts = 0.0
+        self._drain_seen = False
         self._active_sub_ids = set()
         self._file_seen = set()
         self._last_hb_ts = 0.0
         self._sched_key = None
+        self._callback_registered = False
 
     def _log(self, msg):
         try:
@@ -170,6 +520,15 @@ class QmtEmbeddedBridge(object):
         return fn
 
     def _enqueue_out(self, msg):
+        if self.transport == "pipe":
+            raw = json.dumps(msg, ensure_ascii=False, default=str)
+            is_quote = msg.get("type") == "event" and msg.get("event_type") == "quote"
+            if is_quote and self.quote_pipe_enabled:
+                self._pipe_quote_out.put_nowait(raw, len(raw))
+            else:
+                self._pipe_control_out.put_nowait(raw, len(raw))
+            return
+
         try:
             self._out_q.put_nowait(msg)
         except queue.Full:
@@ -190,7 +549,7 @@ class QmtEmbeddedBridge(object):
             except Exception:
                 pass
         for t in list(threading.enumerate()):
-            if t.name == "QmtBridgeSocketWorker" and t is not threading.current_thread():
+            if t.name in _WORKER_THREAD_NAMES and t is not threading.current_thread():
                 owner = getattr(getattr(t, "_target", None), "__self__", None)
                 if owner is not None and owner is not self and hasattr(owner, "stop"):
                     try:
@@ -199,6 +558,23 @@ class QmtEmbeddedBridge(object):
                         pass
         sys._qmt_embedded_bridge_active = self
 
+    def _register_qmt_callbacks(self, ContextInfo, stage):
+        if ContextInfo is None:
+            return
+        if not self._callback_registered:
+            reg_fn = getattr(ContextInfo, "register_callback", None)
+            if callable(reg_fn):
+                try:
+                    reg_fn(0)
+                    self._callback_registered = True
+                except Exception as exc:
+                    self._log("register_callback(0) warning (%s): %s" % (stage, exc))
+        if self.account_id:
+            try:
+                ContextInfo.set_account(self.account_id)
+            except Exception as exc:
+                self._log("set_account(%s) warning (%s): %s" % (self.account_id, stage, exc))
+
     def start(self, ContextInfo, strategy_globals, config=None):
         with self._lock:
             if self._started:
@@ -206,25 +582,55 @@ class QmtEmbeddedBridge(object):
             self._stop_previous_instances()
             self._started = True
             self._started_at = time.time()
+            self._last_drain_ts = self._started_at
+            self._drain_seen = False
+            self._callback_registered = False
             self._stop_evt.clear()
             self._ctx = ContextInfo
             self._g = strategy_globals or {}
 
-            cfg = config or {}
-            self.transport = str(cfg.get("transport") or "socket").strip().lower()
+            cfg = dict(config or {})
+            try:
+                sys.modules.pop("qmt_bridge_local_config", None)
+                import qmt_bridge_local_config
+                override = getattr(qmt_bridge_local_config, "BRIDGE_CONFIG_OVERRIDE", None)
+                if isinstance(override, dict):
+                    cfg.update(override)
+            except Exception:
+                pass
+            self.transport = str(cfg.get("transport") or "pipe").strip().lower()
             self.host = str(cfg.get("host") or "127.0.0.1").strip()
             self.port = int(cfg.get("port") or 18600)
             self.auth_token = str(cfg.get("auth_token") or "")
+            self.pipe_name = _normalize_pipe_name(cfg.get("pipe_name") or DEFAULT_PIPE_NAME)
+            self.quote_pipe_enabled = bool(cfg.get("quote_pipe_enabled", True))
+            self.pipe_connect_timeout_ms = max(200, int(cfg.get("pipe_connect_timeout_ms") or 3000))
+            self.max_frame_bytes = max(1024, int(cfg.get("max_frame_bytes") or PIPE_DEFAULT_MAX_FRAME_BYTES))
+            self.send_max_frames = max(16, int(cfg.get("send_max_frames") or 4096))
+            self.send_max_bytes = max(65536, int(cfg.get("send_max_bytes") or (64 * 1024 * 1024)))
             self.account_id = str(cfg.get("account_id") or getattr(ContextInfo, "accountid", "") or "").strip()
             self.account_type = str(cfg.get("account_type") or "STOCK").strip().upper()
             self.io_dir = str(cfg.get("io_dir") or r"C:\qmt_bridge_io")
             self.poll_ms = max(10, int(cfg.get("poll_ms") or 20))
+            self._pipe_connector = cfg.get("pipe_connector")
 
-            if self.account_id:
-                try:
-                    ContextInfo.set_account(self.account_id)
-                except Exception as exc:
-                    self._log("set_account(%s) failed: %s" % (self.account_id, exc))
+            self._pipe_control_out = _BoundedFrameQueue(
+                max_frames=self.send_max_frames,
+                max_bytes=self.send_max_bytes,
+            )
+            self._pipe_quote_out = _BoundedFrameQueue(
+                max_frames=self.send_max_frames,
+                max_bytes=self.send_max_bytes,
+            )
+            self._pipe_base_instance_id = "%s.%s.%s" % (
+                os.getpid(),
+                int(self._started_at * 1000),
+                uuid.uuid4().hex[:8],
+            )
+            self._pipe_generation = 0
+            self._pipe_active_instance_id = ""
+
+            self._register_qmt_callbacks(ContextInfo, "init")
 
             # Schedule high-frequency 20ms main-thread drain (repeat_times=-1 = infinite!)
             if hasattr(ContextInfo, "schedule_run"):
@@ -245,7 +651,25 @@ class QmtEmbeddedBridge(object):
             except Exception as exc:
                 self._log("run_time fallback registration warning: %s" % exc)
 
-            if self.transport == "socket":
+            if self.transport == "pipe":
+                self._pipe_ctrl_thread = threading.Thread(
+                    target=self._pipe_control_worker,
+                    name="QmtBridgePipeControlWorker",
+                    daemon=True,
+                )
+                self._pipe_ctrl_thread.start()
+                if self.quote_pipe_enabled:
+                    self._pipe_quote_thread = threading.Thread(
+                        target=self._pipe_quote_worker,
+                        name="QmtBridgePipeQuoteWorker",
+                        daemon=True,
+                    )
+                    self._pipe_quote_thread.start()
+                self._log(
+                    "started pipe bridge -> %s (quote_pipe=%s, account_id=%s, poll_ms=%d)"
+                    % (self.pipe_name, self.quote_pipe_enabled, self.account_id, self.poll_ms)
+                )
+            elif self.transport == "socket":
                 self._sock_thread = threading.Thread(
                     target=self._socket_worker,
                     name="QmtBridgeSocketWorker",
@@ -266,15 +690,41 @@ class QmtEmbeddedBridge(object):
             else:
                 self._log("unknown transport: %s" % self.transport)
 
-    def stop(self):
+    def after_init(self, ContextInfo):
+        if ContextInfo is not None:
+            self._ctx = ContextInfo
+        self._register_qmt_callbacks(ContextInfo, "after_init")
+
+    def stop(self, ContextInfo=None):
         with self._lock:
             self._stop_evt.set()
             self._started = False
-            ctx = self._ctx
+            ctx = ContextInfo or self._ctx
             sock = self._active_sock
             self._active_sock = None
             sub_ids = list(self._active_sub_ids)
             self._active_sub_ids.clear()
+            sched_key = self._sched_key
+            self._sched_key = None
+
+        pipe_conns = []
+        with self._pipe_conn_lock:
+            for c in (self._pipe_rx_conn, self._pipe_tx_conn, self._pipe_quote_conn):
+                if c is not None:
+                    pipe_conns.append(c)
+            self._pipe_rx_conn = None
+            self._pipe_tx_conn = None
+            self._pipe_quote_conn = None
+            self._pipe_active_instance_id = ""
+
+        self._pipe_control_out.wake_all()
+        self._pipe_quote_out.wake_all()
+
+        for c in pipe_conns:
+            try:
+                c.close()
+            except Exception:
+                pass
         if sock is not None:
             try:
                 sock.close()
@@ -286,9 +736,9 @@ class QmtEmbeddedBridge(object):
                     ctx.unsubscribe_quote(sid)
                 except Exception:
                     pass
-            if self._sched_key is not None and hasattr(ctx, "cancel_schedule_run"):
+            if sched_key is not None and hasattr(ctx, "cancel_schedule_run"):
                 try:
-                    ctx.cancel_schedule_run(self._sched_key)
+                    ctx.cancel_schedule_run(sched_key)
                 except Exception:
                     pass
 
@@ -298,10 +748,12 @@ class QmtEmbeddedBridge(object):
     def drain(self, ContextInfo):
         if self._stop_evt.is_set():
             return
+        self._last_drain_ts = time.time()
+        self._drain_seen = True
         if not self._drain_lock.acquire(blocking=False):
             return
         try:
-            # 1. Drain socket request queue on QMT main thread
+            # 1. Drain pipe/socket request queue on QMT main thread
             for _ in range(64):
                 try:
                     req = self._req_q.get_nowait()
@@ -337,12 +789,17 @@ class QmtEmbeddedBridge(object):
 
     def _execute_op(self, op, params, ContextInfo):
         if op == "ping":
-            return {
+            info = {
                 "pong": True,
                 "ts": time.time(),
                 "account_id": self.account_id,
                 "pid": os.getpid(),
+                "transport": self.transport,
             }
+            if self.transport == "pipe":
+                info["control_queue"] = self._pipe_control_out.stats()
+                info["quote_queue"] = self._pipe_quote_out.stats()
+            return info
 
         if op == "bind_account":
             acct = str(params.get("account_id") or self.account_id).strip()
@@ -460,8 +917,11 @@ class QmtEmbeddedBridge(object):
             bench = "000001.SH" if market in ("SH", "SHA", "SSE") else "399001.SZ"
             start_date = str(params.get("start_time") or "")
             end_date = str(params.get("end_time") or "")
-            count = max(0, int(params.get("count", 0)))
+            raw_count = params.get("count")
+            count = int(raw_count) if raw_count not in (None, "", 0) else -1
             raw = ContextInfo.get_trading_dates(bench, start_date, end_date, count, period="1d")
+            if not raw and count == -1 and (start_date or end_date):
+                raw = ContextInfo.get_trading_dates(bench, start_date, end_date, 10000, period="1d")
             return [str(x) for x in (raw or [])]
 
         if op == "get_weight_in_index":
@@ -483,7 +943,20 @@ class QmtEmbeddedBridge(object):
 
         if op == "get_sector_list":
             get_sectors = self._get_global("get_sector_list")
-            sectors = (get_sectors() if callable(get_sectors) else []) or []
+            sectors = []
+            if callable(get_sectors):
+                try:
+                    sectors = get_sectors() or []
+                except TypeError:
+                    try:
+                        sectors = get_sectors("") or []
+                    except Exception:
+                        sectors = []
+            if not sectors and hasattr(ContextInfo, "get_sector_list"):
+                try:
+                    sectors = ContextInfo.get_sector_list() or []
+                except Exception:
+                    sectors = []
             out = []
             for sec in sectors:
                 try:
@@ -652,6 +1125,214 @@ class QmtEmbeddedBridge(object):
             }
         )
 
+    # --- Named Pipe Transport Workers (Dedicated qmt_rx / qmt_tx / qmt_quote) ---
+
+    def _open_pipe_role(self, role, instance_id):
+        connector = self._pipe_connector or _connect_win_pipe
+        conn = connector(
+            self.pipe_name,
+            timeout_ms=self.pipe_connect_timeout_ms,
+            stop_event=self._stop_evt,
+            max_frame_bytes=self.max_frame_bytes,
+        )
+        try:
+            hello = {
+                "type": "hello",
+                "role": role,
+                "instance_id": instance_id,
+                "account_id": self.account_id,
+                "py_version": sys.version.split()[0],
+                "pid": os.getpid(),
+                "auth_token": self.auth_token,
+                "started_at": self._started_at,
+                "ts": time.time(),
+            }
+            conn.write_frame(json.dumps(hello, ensure_ascii=False, default=str))
+            return conn
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+
+    def _pipe_control_worker(self):
+        backoff = 0.3
+        while not self._stop_evt.is_set():
+            rx_conn = None
+            tx_conn = None
+            tx_stop = threading.Event()
+            tx_thread = None
+            conn_instance_id = ""
+            try:
+                with self._pipe_conn_lock:
+                    self._pipe_generation += 1
+                    gen = self._pipe_generation
+                    conn_instance_id = "%s.%d" % (self._pipe_base_instance_id, gen)
+
+                rx_conn = self._open_pipe_role("qmt_rx", conn_instance_id)
+                tx_conn = self._open_pipe_role("qmt_tx", conn_instance_id)
+                with self._pipe_conn_lock:
+                    self._pipe_rx_conn = rx_conn
+                    self._pipe_tx_conn = tx_conn
+                    self._pipe_active_instance_id = conn_instance_id
+                backoff = 0.3
+                self._log("connected control pipes to %s (instance=%s)" % (self.pipe_name, conn_instance_id))
+
+                tx_thread = threading.Thread(
+                    target=self._pipe_tx_writer,
+                    args=(tx_conn, rx_conn, tx_stop),
+                    name="QmtBridgePipeTxWorker",
+                    daemon=True,
+                )
+                tx_thread.start()
+
+                # Strictly unidirectional read loop on qmt_rx (never writes after hello)
+                while not self._stop_evt.is_set() and not tx_stop.is_set():
+                    raw = rx_conn.read_frame()
+                    if raw is None:
+                        self._log("proxy closed control pipe; reconnecting")
+                        break
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:
+                        continue
+                    if isinstance(msg, dict) and msg.get("type") == "req":
+                        try:
+                            self._req_q.put(msg, timeout=1.0)
+                        except queue.Full:
+                            self._enqueue_out(
+                                {
+                                    "type": "resp",
+                                    "id": str(msg.get("id") or ""),
+                                    "ok": False,
+                                    "error": "QMT bridge request queue full",
+                                    "error_code": "QUEUE_FULL",
+                                }
+                            )
+            except Exception as exc:
+                if not self._stop_evt.is_set():
+                    self._log("pipe control error (%s), retry in %.1fs" % (exc, backoff))
+                    self._stop_evt.wait(backoff)
+                    backoff = min(3.0, backoff * 1.5)
+            finally:
+                tx_stop.set()
+                self._pipe_control_out.wake_all()
+                quote_to_close = None
+                with self._pipe_conn_lock:
+                    if self._pipe_rx_conn is rx_conn:
+                        self._pipe_rx_conn = None
+                    if self._pipe_tx_conn is tx_conn:
+                        self._pipe_tx_conn = None
+                    if self._pipe_active_instance_id == conn_instance_id:
+                        self._pipe_active_instance_id = ""
+                        quote_to_close = self._pipe_quote_conn
+                        self._pipe_quote_conn = None
+                for c in (rx_conn, tx_conn, quote_to_close):
+                    if c is not None:
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
+                if tx_thread is not None and tx_thread.is_alive():
+                    tx_thread.join(timeout=1.0)
+
+    def _pipe_tx_writer(self, tx_conn, rx_conn, tx_stop):
+        last_hb = time.time()
+        try:
+            while not self._stop_evt.is_set() and not tx_stop.is_set():
+                # Detect QMT stopping the strategy without calling stop() (main-thread drain stalled)
+                now = time.time()
+                if self._drain_seen and (now - self._last_drain_ts) > 5.0:
+                    self._log("main-thread drain stalled (>5s); stopping pipe bridge cleanly")
+                    self._stop_evt.set()
+                    break
+
+                frame = self._pipe_control_out.get(timeout=0.2)
+                if frame is not None:
+                    tx_conn.write_frame(frame)
+                    # Burst-drain any additional queued frames immediately
+                    for _ in range(63):
+                        nxt = self._pipe_control_out.get_nowait()
+                        if nxt is None:
+                            break
+                        tx_conn.write_frame(nxt)
+
+                now = time.time()
+                if (now - last_hb) >= 2.0:
+                    last_hb = now
+                    hb = json.dumps(
+                        {"type": "heartbeat", "ts": now, "account_id": self.account_id},
+                        ensure_ascii=False,
+                    )
+                    tx_conn.write_frame(hb)
+        except Exception as exc:
+            if not self._stop_evt.is_set() and not tx_stop.is_set():
+                self._log("pipe tx write error: %s" % exc)
+        finally:
+            tx_stop.set()
+            quote_conn = None
+            with self._pipe_conn_lock:
+                if self._pipe_tx_conn is tx_conn:
+                    quote_conn = self._pipe_quote_conn
+                    self._pipe_quote_conn = None
+            for c in (rx_conn, tx_conn, quote_conn):
+                if c is not None:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+
+    def _pipe_quote_worker(self):
+        backoff = 0.3
+        while not self._stop_evt.is_set():
+            with self._pipe_conn_lock:
+                instance_id = self._pipe_active_instance_id
+            if not instance_id:
+                self._stop_evt.wait(0.05)
+                continue
+
+            quote_conn = None
+            try:
+                quote_conn = self._open_pipe_role("qmt_quote", instance_id)
+                with self._pipe_conn_lock:
+                    if self._pipe_active_instance_id != instance_id:
+                        raise RuntimeError("control pipe instance changed before quote bind")
+                    self._pipe_quote_conn = quote_conn
+                backoff = 0.3
+                self._log("connected dedicated quote pipe to %s (instance=%s)" % (self.pipe_name, instance_id))
+
+                while not self._stop_evt.is_set():
+                    with self._pipe_conn_lock:
+                        if self._pipe_active_instance_id != instance_id or self._pipe_quote_conn is not quote_conn:
+                            break
+                    frame = self._pipe_quote_out.get(timeout=0.2)
+                    if frame is None:
+                        continue
+                    quote_conn.write_frame(frame)
+                    for _ in range(127):
+                        nxt = self._pipe_quote_out.get_nowait()
+                        if nxt is None:
+                            break
+                        quote_conn.write_frame(nxt)
+            except Exception as exc:
+                if not self._stop_evt.is_set():
+                    self._log("pipe quote error (%s), retry in %.1fs" % (exc, backoff))
+                    self._stop_evt.wait(backoff)
+                    backoff = min(3.0, backoff * 1.5)
+            finally:
+                with self._pipe_conn_lock:
+                    if self._pipe_quote_conn is quote_conn:
+                        self._pipe_quote_conn = None
+                if quote_conn is not None:
+                    try:
+                        quote_conn.close()
+                    except Exception:
+                        pass
+
     # --- Socket Transport Worker ---
 
     def _socket_worker(self):
@@ -690,8 +1371,15 @@ class QmtEmbeddedBridge(object):
                         raw = (json.dumps(out_msg, ensure_ascii=False, default=str) + "\n").encode("utf-8")
                         sock.sendall(raw)
 
-                    # Send periodic heartbeat every 2 seconds
+                    # Detect QMT stopping the strategy without calling stop() (main-thread drain stalled)
                     now = time.time()
+                    last_drain = getattr(self, "_last_drain_ts", now)
+                    if self._drain_seen and now - last_drain > 3.0:
+                        self._log("main-thread drain stalled (>3s); stopping bridge worker cleanly")
+                        self._stop_evt.set()
+                        break
+
+                    # Send periodic heartbeat every 2 seconds
                     if now - last_hb >= 2.0:
                         last_hb = now
                         hb = {"type": "heartbeat", "ts": now, "account_id": self.account_id}
@@ -811,6 +1499,7 @@ class QmtEmbeddedBridge(object):
         self._write_file_heartbeat(force=False)
 
 
+# --- MODULE_ENTRYPOINT_MARKER ---
 BRIDGE = QmtEmbeddedBridge()
 
 
@@ -818,8 +1507,12 @@ def init(ContextInfo, strategy_globals, config=None):
     BRIDGE.start(ContextInfo, strategy_globals, config=config)
 
 
-def stop():
-    BRIDGE.stop()
+def after_init(ContextInfo):
+    BRIDGE.after_init(ContextInfo)
+
+
+def stop(ContextInfo=None):
+    BRIDGE.stop(ContextInfo)
 
 
 def on_bridge_timer(ContextInfo):
@@ -827,7 +1520,7 @@ def on_bridge_timer(ContextInfo):
 
 
 def handlebar(ContextInfo):
-    pass
+    BRIDGE.drain(ContextInfo)
 
 
 def account_callback(ContextInfo, accountInfo):

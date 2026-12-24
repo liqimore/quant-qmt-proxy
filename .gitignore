@@ -57,6 +57,7 @@ logs/
 .env.*.local
 config.local.yml
 config.test.local.yml
+qmt_bridge/qmt_bridge_local_config.py
 
 # QMT related
 # Local xtquant/QMT drop-ins

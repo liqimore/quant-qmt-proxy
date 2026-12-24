@@ -67,10 +67,7 @@ class XtDataSubscriptionHub:
         self._runner_last_error: str | None = None
 
     def _use_bridge(self) -> bool:
-        return (
-            self.settings.xtquant.mode != XTQuantMode.MOCK
-            and self.settings.xtquant.backend in {XTQuantBackend.EMBEDDED_SOCKET, XTQuantBackend.EMBEDDED_FILE}
-        )
+        return self.settings.xtquant.mode != XTQuantMode.MOCK and self.settings.xtquant.backend.is_embedded
 
     def _start_runtime_if_needed(self) -> None:
         if self.settings.xtquant.mode == XTQuantMode.MOCK or self._use_bridge():

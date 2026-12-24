@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
+import queue
+import socket
+import struct
 import threading
 import time
 from types import SimpleNamespace
@@ -31,6 +35,7 @@ from app.services.contracts import (
 )
 from app.services.qmt_bridge_server import (
     FileQmtBridgeHub,
+    NamedPipeQmtBridgeHub,
     QmtBridgeDisconnectedError,
     QmtBridgeTimeoutError,
     SocketQmtBridgeHub,
@@ -58,6 +63,7 @@ class _FakeQmtContextInfo:
         self.accountid = "sim_account_001"
         self.reject_orders = reject_orders
         self.bound_accounts: list[str] = []
+        self.register_callback_calls: list[int] = []
         self.passed_orders: list[dict[str, Any]] = []
         self.cancelled_sysids: list[str] = []
         self.subscriptions: dict[int, tuple[str, Any]] = {}
@@ -89,6 +95,9 @@ class _FakeQmtContextInfo:
 
     def set_account(self, account_id: str, account_type: str = "") -> None:
         self.bound_accounts.append(account_id)
+
+    def register_callback(self, mode: int = 0) -> None:
+        self.register_callback_calls.append(int(mode))
 
     def schedule_run(self, func, time_point, repeat_times=0, interval=None, name=""):
         iv = interval.total_seconds() if interval is not None else 0.02
@@ -751,5 +760,601 @@ def test_embedded_early_quote_events_buffered_for_quote_and_whole_quote():
         sub_hub.shutdown()
     finally:
         qmt_mod.stop()
+        fake_ctx.close()
+        hub.shutdown()
+
+
+class _SocketPairFrameConn:
+    """Cross-platform 8-byte !Q framed connection backed by socket.socketpair()."""
+
+    def __init__(self, sock: socket.socket, max_frame_bytes: int = 128 * 1024 * 1024):
+        self._sock = sock
+        self._max_frame_bytes = max_frame_bytes
+        self._write_lock = threading.RLock()
+        self._closed = False
+
+    def _read_exact(self, n: int) -> bytes | None:
+        chunks: list[bytes] = []
+        rem = n
+        while rem > 0:
+            try:
+                data = self._sock.recv(min(rem, 65536))
+            except OSError:
+                return None
+            if not data:
+                return None
+            chunks.append(data)
+            rem -= len(data)
+        return b"".join(chunks)
+
+    def read_frame(self) -> str | None:
+        header = self._read_exact(8)
+        if header is None:
+            return None
+        size = struct.unpack("!Q", header)[0]
+        if size > self._max_frame_bytes:
+            raise ValueError(f"frame too large: {size} > {self._max_frame_bytes}")
+        if size == 0:
+            return ""
+        data = self._read_exact(size)
+        if data is None:
+            return None
+        return data.decode("utf-8", errors="replace")
+
+    def write_frame(self, payload: str | bytes) -> None:
+        raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+        if len(raw) > self._max_frame_bytes:
+            raise ValueError(f"outbound frame too large: {len(raw)} > {self._max_frame_bytes}")
+        with self._write_lock:
+            self._sock.sendall(struct.pack("!Q", len(raw)) + raw)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+class _InMemoryPipeBroker:
+    """Cross-platform stand-in for Windows Named Pipe server/client pairing."""
+
+    def __init__(self):
+        self._incoming: queue.Queue[_SocketPairFrameConn | None] = queue.Queue()
+        self._closed = False
+
+    def acceptor_factory(self, pipe_name: str, max_frame_bytes: int):
+        broker = self
+
+        class _Acceptor:
+            def accept(self):
+                if broker._closed:
+                    return None
+                return broker._incoming.get()
+
+            def close(self):
+                broker._closed = True
+                broker._incoming.put(None)
+
+        return _Acceptor()
+
+    def connect(
+        self,
+        pipe_name: str,
+        timeout_ms: int = 3000,
+        stop_event: threading.Event | None = None,
+        max_frame_bytes: int = 128 * 1024 * 1024,
+    ) -> _SocketPairFrameConn:
+        if self._closed or (stop_event is not None and stop_event.is_set()):
+            raise RuntimeError("pipe broker closed")
+        s_server, s_client = socket.socketpair()
+        srv_conn = _SocketPairFrameConn(s_server, max_frame_bytes=max_frame_bytes)
+        cli_conn = _SocketPairFrameConn(s_client, max_frame_bytes=max_frame_bytes)
+        self._incoming.put(srv_conn)
+        return cli_conn
+
+
+def test_config_embedded_pipe_env_override(monkeypatch):
+    monkeypatch.setenv("XTQUANT_BACKEND", "embedded_pipe")
+    monkeypatch.setenv("QMT_BRIDGE_PIPE_NAME", r"\\.\pipe\custom_qmt_pipe")
+    monkeypatch.setenv("QMT_BRIDGE_QUOTE_PIPE_ENABLED", "false")
+    settings = load_config("config.yml", app_mode="dev", local_config_file=None)
+    assert settings.xtquant.backend == XTQuantBackend.EMBEDDED_PIPE
+    assert settings.xtquant.backend.is_embedded is True
+    assert settings.xtquant.bridge.pipe_name == r"\\.\pipe\custom_qmt_pipe"
+    assert settings.xtquant.bridge.quote_pipe_enabled is False
+
+
+def test_named_pipe_bridge_end_to_end_dual_channel_data_trading_and_quotes():
+    broker = _InMemoryPipeBroker()
+    hub = NamedPipeQmtBridgeHub(
+        pipe_name=r"\\.\pipe\unit_test_qmt",
+        auth_token="pipe-tok",
+        quote_pipe_enabled=True,
+        request_timeout_seconds=5.0,
+        acceptor_factory=broker.acceptor_factory,
+    )
+    hub.start()
+    qmt_mod = _load_qmt_bridge_module()
+    fake_ctx = _FakeQmtContextInfo()
+    try:
+        settings = _make_dev_bridge_settings(XTQuantBackend.EMBEDDED_PIPE, auth_token="pipe-tok")
+        data_gw = XtDataGateway(settings, bridge_hub=hub)
+        sub_hub = XtDataSubscriptionHub(settings, data_gw, bridge_hub=hub)
+        trader_mgr = TradingSessionManager(settings, TradingEventHub(), bridge_hub=hub)
+
+        assert data_gw.is_ready() is False
+
+        qmt_mod.init(
+            fake_ctx,
+            fake_ctx.make_globals(qmt_mod),
+            {
+                "transport": "pipe",
+                "pipe_name": r"\\.\pipe\unit_test_qmt",
+                "quote_pipe_enabled": True,
+                "auth_token": "pipe-tok",
+                "account_id": "sim_account_001",
+                "poll_ms": 10,
+                "pipe_connector": broker.connect,
+            },
+        )
+        qmt_mod.after_init(fake_ctx)
+        assert fake_ctx.register_callback_calls == [0]
+
+        assert _wait_until(lambda: hub.is_connected() and hub.is_quote_pipe_connected(), timeout=3.0)
+        assert data_gw.is_ready() is True
+        info = hub.status_info()
+        assert info["backend"] == "embedded_pipe"
+        assert info["quote_pipe_connected"] is True
+
+        # 1. Market data RPCs over control pipe
+        ping_res = hub.request("ping")
+        assert ping_res["pong"] is True
+        assert ping_res["transport"] == "pipe"
+
+        ticks = data_gw.get_full_tick_snapshot(["000001.SZ", "510300.SH"])
+        assert len(ticks) == 2
+        assert ticks[0]["tick"]["last_price"] == pytest.approx(10.5)
+
+        klines = data_gw.get_kline_history(KlineHistoryQuery(symbols=["000001.SZ"], period="1d"))
+        assert len(klines[0]["bars"]) == 2
+
+        with pytest.raises(DataServiceException) as l2_exc:
+            data_gw.get_l2_quote(L2Query(symbols=["000001.SZ"]))
+        assert l2_exc.value.error_code == "FEATURE_NOT_SUPPORTED"
+
+        # 2. Quote push must travel over dedicated qmt_quote channel
+        sub_id = sub_hub.create_persistent_quote_subscription(
+            QuoteSubscriptionSpec(symbols=["000001.SZ"], period="tick")
+        )
+        native_sid = sub_hub.get_subscription_info(sub_id)["native_subids"][0]
+        received_quotes: list[dict[str, Any]] = []
+        stream = sub_hub.stream_blocking(sub_id, stop_checker=lambda: len(received_quotes) < 1)
+
+        def _consume():
+            for item in stream:
+                received_quotes.append(item)
+                break
+
+        t_reader = threading.Thread(target=_consume, daemon=True)
+        t_reader.start()
+        time.sleep(0.05)
+        fake_ctx.push_quote(native_sid, {"000001.SZ": {"time": 1798010850000, "lastPrice": 10.88}})
+        t_reader.join(timeout=2.0)
+        assert len(received_quotes) == 1
+        assert received_quotes[0]["data"]["last_price"] == pytest.approx(10.88)
+        assert hub.status_info()["quote_frames_received"] >= 1
+        assert sub_hub.delete_subscription(sub_id) is True
+
+        # 3. Trading lifecycle over control pipe
+        sess = trader_mgr.open_session(OpenSessionCommand(account_id="sim_account_001", account_type="STOCK"))
+        sid = sess["session_id"]
+        assert trader_mgr.get_stock_asset(sid)["cash"] == pytest.approx(10000000.0)
+        assert len(trader_mgr.get_stock_positions(sid)) == 1
+
+        order = trader_mgr.submit_stock_order(
+            SubmitStockOrderCommand(
+                session_id=sid,
+                stock_code="000001.SZ",
+                side=23,
+                price_type=11,
+                volume=100,
+                price=10.2,
+                order_remark="pipe_cid_001",
+            )
+        )
+        assert order["order_sysid"] == "SYS1001"
+        assert order["order_remark"] == "pipe_cid_001"
+        assert trader_mgr.cancel_stock_order(CancelStockOrderCommand(session_id=sid, order_id=order["order_id"])) is True
+        assert "SYS1001" in fake_ctx.cancelled_sysids
+
+        fake_ctx.reject_orders = True
+        with pytest.raises(TradingServiceException) as rej:
+            trader_mgr.submit_stock_order(
+                SubmitStockOrderCommand(
+                    session_id=sid,
+                    stock_code="000001.SZ",
+                    side=23,
+                    price_type=11,
+                    volume=100,
+                    price=10.2,
+                )
+            )
+        assert "insufficient funds" in str(rej.value)
+
+        trader_mgr.shutdown()
+        sub_hub.shutdown()
+    finally:
+        qmt_mod.stop(fake_ctx)
+        fake_ctx.close()
+        hub.shutdown()
+
+
+def test_named_pipe_bridge_quote_fallback_when_quote_pipe_disabled():
+    broker = _InMemoryPipeBroker()
+    hub = NamedPipeQmtBridgeHub(
+        pipe_name=r"\\.\pipe\unit_test_no_qpipe",
+        quote_pipe_enabled=False,
+        request_timeout_seconds=4.0,
+        acceptor_factory=broker.acceptor_factory,
+    )
+    hub.start()
+    qmt_mod = _load_qmt_bridge_module()
+    fake_ctx = _FakeQmtContextInfo()
+    try:
+        settings = _make_dev_bridge_settings(XTQuantBackend.EMBEDDED_PIPE)
+        settings.xtquant.bridge.quote_pipe_enabled = False
+        data_gw = XtDataGateway(settings, bridge_hub=hub)
+        sub_hub = XtDataSubscriptionHub(settings, data_gw, bridge_hub=hub)
+        qmt_mod.init(
+            fake_ctx,
+            fake_ctx.make_globals(qmt_mod),
+            {
+                "transport": "pipe",
+                "pipe_name": r"\\.\pipe\unit_test_no_qpipe",
+                "quote_pipe_enabled": False,
+                "account_id": "sim_account_001",
+                "poll_ms": 10,
+                "pipe_connector": broker.connect,
+            },
+        )
+        assert _wait_until(hub.is_connected, timeout=3.0)
+        assert hub.is_quote_pipe_connected() is False
+
+        sub_id = sub_hub.create_persistent_quote_subscription(
+            QuoteSubscriptionSpec(symbols=["000001.SZ"], period="tick")
+        )
+        native_sid = sub_hub.get_subscription_info(sub_id)["native_subids"][0]
+        got: list[dict[str, Any]] = []
+        stream = sub_hub.stream_blocking(sub_id, stop_checker=lambda: len(got) < 1)
+
+        def _consume():
+            for item in stream:
+                got.append(item)
+                break
+
+        t = threading.Thread(target=_consume, daemon=True)
+        t.start()
+        time.sleep(0.05)
+        fake_ctx.push_quote(native_sid, {"000001.SZ": {"time": 1798010850000, "lastPrice": 11.11}})
+        t.join(timeout=2.0)
+        assert len(got) == 1
+        assert got[0]["data"]["last_price"] == pytest.approx(11.11)
+        assert hub.status_info()["quote_frames_received"] == 0
+        sub_hub.shutdown()
+    finally:
+        qmt_mod.stop(fake_ctx)
+        fake_ctx.close()
+        hub.shutdown()
+
+
+def test_named_pipe_bridge_disconnect_reload_and_backpressure():
+    broker = _InMemoryPipeBroker()
+    hub = NamedPipeQmtBridgeHub(
+        pipe_name=r"\\.\pipe\unit_test_reload",
+        request_timeout_seconds=3.0,
+        acceptor_factory=broker.acceptor_factory,
+    )
+    hub.start()
+    mod1 = _load_qmt_bridge_module()
+    mod2 = _load_qmt_bridge_module()
+    ctx1 = _FakeQmtContextInfo()
+    ctx2 = _FakeQmtContextInfo()
+    try:
+        # Bounded queue drops oldest frames cleanly under both frame and byte pressure
+        bq = mod1._BoundedFrameQueue(max_frames=3, max_bytes=4096)
+        for i in range(5):
+            bq.put_nowait(f"frame-{i}", 10)
+        assert bq.dropped_frames == 2
+        assert [bq.get_nowait() for _ in range(3)] == ["frame-2", "frame-3", "frame-4"]
+
+        mod1.init(
+            ctx1,
+            ctx1.make_globals(mod1),
+            {
+                "transport": "pipe",
+                "pipe_name": r"\\.\pipe\unit_test_reload",
+                "account_id": "sim_account_001",
+                "poll_ms": 10,
+                "pipe_connector": broker.connect,
+            },
+        )
+        assert _wait_until(hub.is_connected, timeout=3.0)
+        assert hub.request("ping")["pong"] is True
+
+        # Strategy hot-reload without stop() replaces old instance cleanly
+        time.sleep(0.02)
+        mod2.init(
+            ctx2,
+            ctx2.make_globals(mod2),
+            {
+                "transport": "pipe",
+                "pipe_name": r"\\.\pipe\unit_test_reload",
+                "account_id": "sim_account_001",
+                "poll_ms": 10,
+                "pipe_connector": broker.connect,
+            },
+        )
+        assert _wait_until(lambda: mod1.BRIDGE._stop_evt.is_set() and hub.is_connected(), timeout=3.0)
+
+        # Stale peer with older started_at must be rejected without disrupting mod2
+        stale_rx = broker.connect(r"\\.\pipe\unit_test_reload")
+        stale_tx = broker.connect(r"\\.\pipe\unit_test_reload")
+        stale_rx.write_frame(json.dumps({"type": "hello", "role": "qmt_rx", "instance_id": "stale", "started_at": 1.0}))
+        stale_tx.write_frame(json.dumps({"type": "hello", "role": "qmt_tx", "instance_id": "stale", "started_at": 1.0}))
+        time.sleep(0.05)
+        stale_rx.close()
+        stale_tx.close()
+        assert hub.request("ping")["pong"] is True
+
+        # Stopping active bridge wakes in-flight requests / marks hub disconnected
+        mod2.stop(ctx2)
+        assert _wait_until(lambda: not hub.is_connected(), timeout=3.0)
+        with pytest.raises(QmtBridgeDisconnectedError):
+            hub.request("ping")
+    finally:
+        mod1.stop(ctx1)
+        mod2.stop(ctx2)
+        ctx1.close()
+        ctx2.close()
+        hub.shutdown()
+
+
+def test_qmt_bridge_lite_builder_and_end_to_end():
+    builder_path = Path(__file__).resolve().parents[2] / "scripts" / "build_qmt_bridge_lite.py"
+    spec = importlib.util.spec_from_file_location("build_qmt_bridge_lite", builder_path)
+    assert spec and spec.loader
+    builder_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder_mod)
+
+    src = builder_mod.build_lite_source(
+        transport="pipe",
+        pipe_name=r"\\.\pipe\unit_test_lite",
+        account_id="sim_account_001",
+        poll_ms=10,
+    )
+    # Must be pure ASCII (valid in both GBK and UTF-8) and free of restricted imports
+    src.encode("ascii")
+    src.encode("gbk")
+    assert "from __future__" not in src
+    assert "import importlib" not in src
+    assert "import inspect" not in src
+    assert "def after_init(ContextInfo):" in src
+    assert "def stop(ContextInfo=None):" in src
+
+    broker = _InMemoryPipeBroker()
+    hub = NamedPipeQmtBridgeHub(
+        pipe_name=r"\\.\pipe\unit_test_lite",
+        request_timeout_seconds=4.0,
+        acceptor_factory=broker.acceptor_factory,
+    )
+    hub.start()
+    fake_ctx = _FakeQmtContextInfo()
+    ns: dict[str, Any] = {}
+    try:
+        exec(compile(src, "qmt_bridge_lite.py", "exec"), ns)
+        ns["BRIDGE_CONFIG"]["pipe_connector"] = broker.connect
+        ns.update(fake_ctx.make_globals(SimpleNamespace(**ns)))
+        ns["init"](fake_ctx)
+        ns["after_init"](fake_ctx)
+        assert _wait_until(lambda: hub.is_connected() and hub.is_quote_pipe_connected(), timeout=3.0)
+
+        settings = _make_dev_bridge_settings(XTQuantBackend.EMBEDDED_PIPE)
+        data_gw = XtDataGateway(settings, bridge_hub=hub)
+        ticks = data_gw.get_full_tick_snapshot(["000001.SZ"])
+        assert ticks[0]["tick"]["last_price"] == pytest.approx(10.5)
+    finally:
+        if "stop" in ns:
+            ns["stop"](fake_ctx)
+        fake_ctx.close()
+        hub.shutdown()
+
+
+@pytest.mark.skipif(
+    __import__("os").name != "nt",
+    reason="Real kernel32 Named Pipe end-to-end test runs on Windows",
+)
+def test_real_windows_named_pipe_end_to_end():
+    import uuid as _uuid
+
+    pipe_name = rf"\\.\pipe\quant_qmt_proxy_test_{_uuid.uuid4().hex[:8]}"
+    hub = NamedPipeQmtBridgeHub(
+        pipe_name=pipe_name,
+        auth_token="win-pipe-tok",
+        quote_pipe_enabled=True,
+        request_timeout_seconds=5.0,
+    )
+    hub.start()
+    qmt_mod = _load_qmt_bridge_module()
+    fake_ctx = _FakeQmtContextInfo()
+    try:
+        settings = _make_dev_bridge_settings(XTQuantBackend.EMBEDDED_PIPE, auth_token="win-pipe-tok")
+        data_gw = XtDataGateway(settings, bridge_hub=hub)
+        sub_hub = XtDataSubscriptionHub(settings, data_gw, bridge_hub=hub)
+        trader_mgr = TradingSessionManager(settings, TradingEventHub(), bridge_hub=hub)
+
+        qmt_mod.init(
+            fake_ctx,
+            fake_ctx.make_globals(qmt_mod),
+            {
+                "transport": "pipe",
+                "pipe_name": pipe_name,
+                "quote_pipe_enabled": True,
+                "auth_token": "win-pipe-tok",
+                "account_id": "sim_account_001",
+                "poll_ms": 10,
+            },
+        )
+        qmt_mod.after_init(fake_ctx)
+        assert _wait_until(lambda: hub.is_connected() and hub.is_quote_pipe_connected(), timeout=5.0)
+
+        ping_res = hub.request("ping")
+        assert ping_res["pong"] is True
+        assert ping_res["transport"] == "pipe"
+
+        ticks = data_gw.get_full_tick_snapshot(["000001.SZ"])
+        assert ticks[0]["tick"]["last_price"] == pytest.approx(10.5)
+
+        sub_id = sub_hub.create_persistent_quote_subscription(
+            QuoteSubscriptionSpec(symbols=["000001.SZ"], period="tick")
+        )
+        native_sid = sub_hub.get_subscription_info(sub_id)["native_subids"][0]
+        got: list[dict[str, Any]] = []
+        stream = sub_hub.stream_blocking(sub_id, stop_checker=lambda: len(got) < 1)
+
+        def _consume():
+            for item in stream:
+                got.append(item)
+                break
+
+        t = threading.Thread(target=_consume, daemon=True)
+        t.start()
+        time.sleep(0.05)
+        fake_ctx.push_quote(native_sid, {"000001.SZ": {"time": 1798010850000, "lastPrice": 12.34}})
+        t.join(timeout=3.0)
+        assert len(got) == 1
+        assert got[0]["data"]["last_price"] == pytest.approx(12.34)
+        assert hub.status_info()["quote_frames_received"] >= 1
+
+        sess = trader_mgr.open_session(OpenSessionCommand(account_id="sim_account_001", account_type="STOCK"))
+        order = trader_mgr.submit_stock_order(
+            SubmitStockOrderCommand(
+                session_id=sess["session_id"],
+                stock_code="000001.SZ",
+                side=23,
+                price_type=11,
+                volume=100,
+                price=10.2,
+                order_remark="win_pipe_order",
+            )
+        )
+        assert order["order_sysid"] == "SYS1001"
+        assert trader_mgr.cancel_stock_order(CancelStockOrderCommand(session_id=sess["session_id"], order_id=order["order_id"])) is True
+
+        trader_mgr.shutdown()
+        sub_hub.shutdown()
+    finally:
+        qmt_mod.stop(fake_ctx)
+        fake_ctx.close()
+        hub.shutdown()
+
+
+def test_embedded_two_stage_order_callback_waits_for_real_sysid():
+    broker = _InMemoryPipeBroker()
+    hub = NamedPipeQmtBridgeHub(
+        pipe_name=r"\\.\pipe\unit_test_two_stage",
+        request_timeout_seconds=4.0,
+        acceptor_factory=broker.acceptor_factory,
+    )
+    hub.start()
+    qmt_mod = _load_qmt_bridge_module()
+    fake_ctx = _FakeQmtContextInfo()
+
+    def _two_stage_globals():
+        g = fake_ctx.make_globals(qmt_mod)
+
+        def passorder(op_type, order_type, account_id, stock_code, price_type, price, volume, strategy_name, quick_trade, user_order_id, ContextInfo):
+            inst, exch = stock_code.split(".")
+            # Stage 1: pre-report callback with empty m_strOrderSysID
+            pending_obj = SimpleNamespace(
+                m_strAccountID=account_id,
+                m_strInstrumentID=inst,
+                m_strExchangeID=exch,
+                m_strInstrumentName="示例股票",
+                m_nOrderID=0,
+                m_strOrderSysID="",
+                m_strInsertDate="20261224",
+                m_strInsertTime="112136",
+                m_nOffsetFlag=48,
+                m_nVolumeTotalOriginal=volume,
+                m_nPriceType=price_type,
+                m_dLimitPrice=price,
+                m_nVolumeTraded=0,
+                m_dTradedPrice=0.0,
+                m_nOrderStatus=48,
+                m_strCancelInfo="pending",
+                m_strOptName=strategy_name,
+                m_strRemark=user_order_id,
+            )
+            qmt_mod.order_callback(ContextInfo, pending_obj)
+
+            # Stage 2: counter-accepted callback arriving ~30ms later with real m_strOrderSysID
+            def _emit_stage2():
+                time.sleep(0.03)
+                accepted_obj = SimpleNamespace(**vars(pending_obj))
+                accepted_obj.m_strOrderSysID = "12066"
+                accepted_obj.m_nOrderStatus = 50
+                accepted_obj.m_strCancelInfo = "reported"
+                fake_ctx.orders.append(accepted_obj)
+                qmt_mod.order_callback(ContextInfo, accepted_obj)
+
+            threading.Thread(target=_emit_stage2, daemon=True).start()
+
+        g["passorder"] = passorder
+        return g
+
+    try:
+        settings = _make_dev_bridge_settings(XTQuantBackend.EMBEDDED_PIPE)
+        trader_mgr = TradingSessionManager(settings, TradingEventHub(), bridge_hub=hub)
+        qmt_mod.init(
+            fake_ctx,
+            _two_stage_globals(),
+            {
+                "transport": "pipe",
+                "pipe_name": r"\\.\pipe\unit_test_two_stage",
+                "account_id": "sim_account_001",
+                "poll_ms": 10,
+                "pipe_connector": broker.connect,
+            },
+        )
+        assert _wait_until(hub.is_connected, timeout=3.0)
+
+        sess = trader_mgr.open_session(OpenSessionCommand(account_id="sim_account_001", account_type="STOCK"))
+        sid = sess["session_id"]
+        order = trader_mgr.submit_stock_order(
+            SubmitStockOrderCommand(
+                session_id=sid,
+                stock_code="000001.SZ",
+                side=23,
+                price_type=11,
+                volume=100,
+                price=10.89,
+                order_remark="two_stage_cid",
+            )
+        )
+        assert order["order_sysid"] == "12066"
+        assert order["order_status_code"] == 50
+        assert order["order_remark"] == "two_stage_cid"
+        assert trader_mgr.cancel_stock_order(CancelStockOrderCommand(session_id=sid, order_id=order["order_id"])) is True
+        assert fake_ctx.cancelled_sysids == ["12066"]
+        trader_mgr.shutdown()
+    finally:
+        qmt_mod.stop(fake_ctx)
         fake_ctx.close()
         hub.shutdown()

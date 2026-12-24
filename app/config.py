@@ -21,14 +21,28 @@ class XTQuantMode(str, Enum):
 
 class XTQuantBackend(str, Enum):
     XTQUANT = "xtquant"
+    EMBEDDED_PIPE = "embedded_pipe"
     EMBEDDED_SOCKET = "embedded_socket"
     EMBEDDED_FILE = "embedded_file"
+
+    @property
+    def is_embedded(self) -> bool:
+        return self in {
+            XTQuantBackend.EMBEDDED_PIPE,
+            XTQuantBackend.EMBEDDED_SOCKET,
+            XTQuantBackend.EMBEDDED_FILE,
+        }
 
 
 class XTQuantBridgeConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 18600
     auth_token: str = ""
+    pipe_name: str = r"\\.\pipe\quant_qmt_proxy"
+    quote_pipe_enabled: bool = True
+    max_frame_bytes: int = 128 * 1024 * 1024
+    send_max_frames: int = 4096
+    send_max_bytes: int = 64 * 1024 * 1024
     request_timeout_seconds: float = 10.0
     order_ack_timeout_seconds: float = 5.0
     heartbeat_timeout_seconds: float = 15.0
@@ -194,7 +208,7 @@ def _normalize_mode(mode: str | None) -> str:
 
 def _normalize_backend(value: str | None) -> str:
     normalized = (value or "xtquant").strip().lower()
-    if normalized not in {"xtquant", "embedded_socket", "embedded_file"}:
+    if normalized not in {"xtquant", "embedded_pipe", "embedded_socket", "embedded_file"}:
         if value is None or not str(value).strip():
             return "xtquant"
         raise ConfigurationException(
@@ -254,6 +268,8 @@ def load_config(
     bridge_host_override = os.getenv("QMT_BRIDGE_HOST")
     bridge_port_override = os.getenv("QMT_BRIDGE_PORT")
     bridge_token_override = os.getenv("QMT_BRIDGE_TOKEN")
+    bridge_pipe_name_override = os.getenv("QMT_BRIDGE_PIPE_NAME")
+    bridge_quote_pipe_override = os.getenv("QMT_BRIDGE_QUOTE_PIPE_ENABLED")
     bridge_io_dir_override = os.getenv("QMT_BRIDGE_IO_DIR")
     xtquant_config = config_data.get("xtquant", {})
     xtquant_bridge_config = xtquant_config.get("bridge", {})
@@ -324,6 +340,22 @@ def load_config(
                     bridge_token_override
                     if bridge_token_override is not None
                     else xtquant_bridge_config.get("auth_token", "")
+                ),
+                "pipe_name": (
+                    bridge_pipe_name_override
+                    or xtquant_bridge_config.get("pipe_name", r"\\.\pipe\quant_qmt_proxy")
+                ),
+                "quote_pipe_enabled": (
+                    _env_flag("QMT_BRIDGE_QUOTE_PIPE_ENABLED", True)
+                    if bridge_quote_pipe_override is not None
+                    else bool(xtquant_bridge_config.get("quote_pipe_enabled", True))
+                ),
+                "max_frame_bytes": int(
+                    xtquant_bridge_config.get("max_frame_bytes", 128 * 1024 * 1024)
+                ),
+                "send_max_frames": int(xtquant_bridge_config.get("send_max_frames", 4096)),
+                "send_max_bytes": int(
+                    xtquant_bridge_config.get("send_max_bytes", 64 * 1024 * 1024)
                 ),
                 "request_timeout_seconds": float(
                     xtquant_bridge_config.get("request_timeout_seconds", 10.0)

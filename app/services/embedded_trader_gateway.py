@@ -162,12 +162,13 @@ def _to_trade_obj(
 
 
 class _OrderAckWaiter:
-    __slots__ = ("event", "order_id", "order_sysid", "error_msg")
+    __slots__ = ("event", "order_id", "order_sysid", "fallback_order_id", "error_msg")
 
     def __init__(self) -> None:
         self.event = threading.Event()
         self.order_id: int | None = None
         self.order_sysid: str = ""
+        self.fallback_order_id: int | None = None
         self.error_msg: str | None = None
 
 
@@ -340,15 +341,20 @@ class EmbeddedTraderGateway:
         if event_type == "stock_order":
             raw_remark = str(raw.get("m_strRemark") or raw.get("order_remark") or "")
             obj = self._to_order_obj(raw)
+            # Deliver event to TradingSessionManager BEFORE waking waiter so
+            # session.orders[order_id] already contains the real order_sysid.
+            if self._event_handler is not None:
+                self._event_handler("stock_order", obj)
             if raw_remark:
                 with self._map_lock:
                     waiter = self._pending_acks.get(raw_remark)
                 if waiter is not None:
-                    waiter.order_id = int(obj.order_id)
-                    waiter.order_sysid = obj.order_sysid
-                    waiter.event.set()
-            if self._event_handler is not None:
-                self._event_handler("stock_order", obj)
+                    if obj.order_sysid or int(obj.order_status) in TERMINAL_STATUS_CODES:
+                        waiter.order_id = int(obj.order_id)
+                        waiter.order_sysid = obj.order_sysid
+                        waiter.event.set()
+                    else:
+                        waiter.fallback_order_id = int(obj.order_id)
             return
 
         if event_type == "stock_trade":
@@ -471,6 +477,9 @@ class EmbeddedTraderGateway:
                 return int(matched_local_id)
         except Exception as exc:
             logger.warning(f"fallback ORDER query after passorder timeout failed: {exc}")
+
+        if waiter.fallback_order_id and waiter.fallback_order_id > 0:
+            return int(waiter.fallback_order_id)
 
         raise RuntimeError(
             f"QMT passorder ack timed out after {self._order_ack_timeout_seconds:.1f}s (user_order_id={correlation_id})"

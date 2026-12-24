@@ -408,7 +408,7 @@ class TradingSessionManager:
     def _connect_gateway(
         self, account_id: str, account_type: str, session_id: str
     ) -> XTTraderGateway | EmbeddedTraderGateway:
-        if self.settings.xtquant.backend in {XTQuantBackend.EMBEDDED_SOCKET, XTQuantBackend.EMBEDDED_FILE}:
+        if self.settings.xtquant.backend.is_embedded:
             if self._bridge_hub is None:
                 raise TradingServiceException(
                     f"QMT embedded bridge ({self.settings.xtquant.backend.value}) is not initialized",

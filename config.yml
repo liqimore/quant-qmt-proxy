@@ -26,6 +26,7 @@ grpc:
 xtquant:
   # 后端模式：
   # - xtquant（默认）：原生 MiniQMT / xtquant RPC 直连
+  # - embedded_pipe：无 MiniQMT 时，使用纯标准库 Windows Named Pipe（控制/行情双通道分离）与 QMT 完整端交互
   # - embedded_socket：无 MiniQMT 时，由 QMT 完整端内置桥接脚本反连本机回环 TCP
   # - embedded_file：无 MiniQMT 且无网时，通过本机原子文件队列与 QMT 完整端交互
   backend: "xtquant"
@@ -33,6 +34,11 @@ xtquant:
     host: "127.0.0.1"
     port: 18600
     auth_token: ""
+    pipe_name: '\\.\pipe\quant_qmt_proxy'
+    quote_pipe_enabled: true
+    max_frame_bytes: 134217728
+    send_max_frames: 4096
+    send_max_bytes: 67108864
     request_timeout_seconds: 10.0
     order_ack_timeout_seconds: 5.0
     heartbeat_timeout_seconds: 15.0
