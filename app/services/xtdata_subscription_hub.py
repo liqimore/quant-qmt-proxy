@@ -62,9 +62,15 @@ class XtDataSubscriptionHub:
         self._runner_lock = threading.Lock()
         self._subscriptions: dict[str, SubscriptionRecord] = {}
         self._bridge_unregisters: dict[str, list[Callable[[], None]]] = {}
+        self._unregister_bridge_lifecycle: Callable[[], None] | None = None
         self._runner_started = False
         self._runner_thread: threading.Thread | None = None
         self._runner_last_error: str | None = None
+        if self._bridge_hub is not None and self._use_bridge():
+            self._unregister_bridge_lifecycle = self._bridge_hub.register_lifecycle_listener(
+                on_connect=self._on_bridge_connected,
+                on_disconnect=self._on_bridge_disconnected,
+            )
 
     def _use_bridge(self) -> bool:
         return self.settings.xtquant.mode != XTQuantMode.MOCK and self.settings.xtquant.backend.is_embedded
@@ -245,10 +251,81 @@ class XtDataSubscriptionHub:
             return [self._serialize_record(record) for record in self._subscriptions.values()]
 
     def shutdown(self) -> None:
+        if self._unregister_bridge_lifecycle is not None:
+            try:
+                self._unregister_bridge_lifecycle()
+            except Exception:
+                pass
+            self._unregister_bridge_lifecycle = None
         with self._lock:
             subscription_ids = list(self._subscriptions.keys())
         for subscription_id in subscription_ids:
             self.delete_subscription(subscription_id)
+
+    def _on_bridge_disconnected(self) -> None:
+        with self._lock:
+            all_unregisters = list(self._bridge_unregisters.values())
+            self._bridge_unregisters.clear()
+            records = list(self._subscriptions.values())
+            for rec in records:
+                rec.native_subids = []
+        for fn_list in all_unregisters:
+            for fn in fn_list:
+                try:
+                    fn()
+                except Exception:
+                    pass
+        if records:
+            logger.info(
+                f"cleared stale bridge quote subids for {len(records)} active subscription(s) on QMT bridge disconnect"
+            )
+
+    def _on_bridge_connected(self) -> None:
+        if not self._use_bridge() or self._bridge_hub is None:
+            return
+        with self._lock:
+            records = [rec for rec in self._subscriptions.values() if rec.active]
+        if not records:
+            return
+        logger.info(
+            f"re-subscribing {len(records)} active quote subscription(s) after QMT bridge reconnect"
+        )
+        for rec in records:
+            with self._lock:
+                if not rec.active or rec.subscription_id not in self._subscriptions:
+                    continue
+                old_unregs = self._bridge_unregisters.pop(rec.subscription_id, [])
+                rec.native_subids = []
+            for fn in old_unregs:
+                try:
+                    fn()
+                except Exception:
+                    pass
+            resub_ok = False
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    if rec.subscription_type == "whole_quote":
+                        self._subscribe_bridge_whole_quote(rec)
+                    else:
+                        self._subscribe_bridge_quote(rec)
+                    resub_ok = True
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        time.sleep(0.8)
+            if resub_ok:
+                logger.info(
+                    f"re-subscribed bridge {rec.subscription_type} after QMT reconnect: "
+                    f"id={rec.subscription_id}, symbols={rec.symbols or rec.markets}, subids={rec.native_subids}"
+                )
+            else:
+                logger.warning(
+                    f"failed to re-subscribe {rec.subscription_id} after QMT reconnect ({last_exc}); "
+                    f"closing consumer streams so clients reconnect"
+                )
+                self.delete_subscription(rec.subscription_id)
 
     def _create_quote_subscription(
         self,

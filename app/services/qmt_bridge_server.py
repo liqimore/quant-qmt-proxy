@@ -71,6 +71,7 @@ class QmtBridgeHub(abc.ABC):
         self.heartbeat_timeout_seconds = max(1.0, float(heartbeat_timeout_seconds))
         self._listener_lock = threading.RLock()
         self._trade_listeners: dict[str, tuple[str, TradeListener]] = {}
+        self._lifecycle_listeners: dict[str, tuple[Callable[[], None] | None, Callable[[], None] | None]] = {}
         self._quote_listeners: dict[int, QuoteListener] = {}
         self._quote_dispatch_locks: dict[int, threading.Lock] = {}
         self._early_quote_events: dict[int, deque[tuple[float, dict[str, Any]]]] = {}
@@ -231,10 +232,47 @@ class QmtBridgeHub(abc.ABC):
             except Exception as exc:
                 logger.warning(f"bridge trade listener failed for event={event_type}: {exc}")
 
+    def register_lifecycle_listener(
+        self,
+        *,
+        on_connect: Callable[[], None] | None = None,
+        on_disconnect: Callable[[], None] | None = None,
+    ) -> Callable[[], None]:
+        listener_id = uuid.uuid4().hex
+        with self._listener_lock:
+            self._lifecycle_listeners[listener_id] = (on_connect, on_disconnect)
+
+        def unregister() -> None:
+            with self._listener_lock:
+                self._lifecycle_listeners.pop(listener_id, None)
+
+        return unregister
+
+    def _notify_connected_async(self) -> None:
+        with self._listener_lock:
+            callbacks = [cb for cb, _ in self._lifecycle_listeners.values() if cb is not None]
+        if not callbacks:
+            return
+
+        def worker() -> None:
+            for cb in callbacks:
+                try:
+                    cb()
+                except Exception as exc:
+                    logger.warning(f"bridge on_connect listener error: {exc}")
+
+        threading.Thread(target=worker, daemon=True, name="qmt-bridge-on-connect").start()
+
     def _notify_disconnected(self) -> None:
         with self._listener_lock:
             self._early_quote_events.clear()
             targets = list(self._trade_listeners.values())
+            disconnect_cbs = [cb for _, cb in self._lifecycle_listeners.values() if cb is not None]
+        for cb in disconnect_cbs:
+            try:
+                cb()
+            except Exception as exc:
+                logger.warning(f"bridge on_disconnect listener error: {exc}")
         for _account, listener in targets:
             try:
                 listener("disconnected", None)
@@ -490,10 +528,12 @@ class SocketQmtBridgeHub(QmtBridgeHub):
                 except Exception:
                     pass
                 self._fail_all_pending(QmtBridgeDisconnectedError("QMT bridge connection replaced"))
+                self._notify_disconnected()
 
             logger.info(
                 f"QMT embedded bridge handshake OK: peer={addr[0]}:{addr[1]}, account_id={hello.get('account_id', '')}, pid={hello.get('pid')}"
             )
+            self._notify_connected_async()
 
             conn.settimeout(1.0)
             while not self._stopped.is_set():
@@ -720,6 +760,8 @@ class FileQmtBridgeHub(QmtBridgeHub):
                 now_connected = self.is_connected()
                 if self._was_connected and not now_connected:
                     self._notify_disconnected()
+                elif not self._was_connected and now_connected:
+                    self._notify_connected_async()
                 self._was_connected = now_connected
 
                 today = datetime.now().strftime("%Y%m%d")
@@ -1089,6 +1131,7 @@ class NamedPipeQmtBridgeHub(QmtBridgeHub):
             if replaced_active:
                 logger.info("QMT pipe bridge replaced previous peer connection with newer instance")
                 self._fail_all_pending(QmtBridgeDisconnectedError("QMT pipe bridge connection replaced"))
+                self._notify_disconnected()
 
             if role == "qmt_rx":
                 # Proxy only writes requests to qmt_rx; keep handle open and exit handshake thread.
@@ -1109,6 +1152,8 @@ class NamedPipeQmtBridgeHub(QmtBridgeHub):
                     f"QMT pipe bridge control channel ready: pipe={self.pipe_name}, instance_id={instance_id}, "
                     f"account_id={hello.get('account_id', '')}, pid={hello.get('pid')}"
                 )
+                if my_generation > 0:
+                    self._notify_connected_async()
                 self._read_tx_loop(conn, my_generation)
                 return
 

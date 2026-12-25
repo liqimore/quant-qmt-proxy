@@ -193,6 +193,7 @@ class EmbeddedTraderGateway:
         self._order_ack_timeout_seconds = max(0.5, float(order_ack_timeout_seconds))
         self._connected_flag = False
         self._unregister_listener: Callable[[], None] | None = None
+        self._unregister_lifecycle: Callable[[], None] | None = None
 
         self._map_lock = threading.RLock()
         self._next_local_order_id = 100_000
@@ -218,13 +219,39 @@ class EmbeddedTraderGateway:
             self.account_id,
             self._on_bridge_event,
         )
+        self._unregister_lifecycle = self._hub.register_lifecycle_listener(
+            on_connect=self._on_bridge_reconnected,
+        )
         self._connected_flag = True
         logger.info(
             f"embedded trader gateway ready: backend={self._hub.backend_name}, account_id={self.account_id}, account_type={self.account_type}"
         )
 
+    def _on_bridge_reconnected(self) -> None:
+        if not self._connected_flag or not self._hub.is_connected():
+            return
+        try:
+            self._hub.request(
+                "bind_account",
+                {"account_id": self.account_id, "account_type": self.account_type},
+                timeout=5.0,
+            )
+            logger.info(
+                f"re-bound account on QMT bridge reconnect: account_id={self.account_id}, account_type={self.account_type}"
+            )
+        except Exception as exc:
+            logger.warning(
+                f"failed to re-bind account on QMT bridge reconnect: account_id={self.account_id}, err={exc}"
+            )
+
     def disconnect(self) -> None:
         self._connected_flag = False
+        if self._unregister_lifecycle is not None:
+            try:
+                self._unregister_lifecycle()
+            except Exception:
+                pass
+            self._unregister_lifecycle = None
         if self._unregister_listener is not None:
             try:
                 self._unregister_listener()
